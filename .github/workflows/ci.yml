@@ -51,7 +51,7 @@ jobs:
     # The same source verifies and passes all 42 privileged tests with
     # clang-18 on ubuntu-24.04, so pin the image the engine is known to run on
     # until the program size is reduced.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
     concurrency:
       group: privileged-ebpf-${{ github.head_ref || github.ref_name }}
