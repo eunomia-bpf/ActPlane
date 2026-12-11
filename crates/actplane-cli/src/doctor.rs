@@ -2550,7 +2550,9 @@ fn active_lsms() -> Option<String> {
 fn bpf_lsm_status_line(active: Option<&str>, next_boot: Option<&Path>) -> String {
     match active {
         None => "⚠ BPF-LSM: cannot read /sys/kernel/security/lsm, so the active LSM list \
-                 is unknown; rerun `sudo actplane doctor`"
+                 is unknown; if securityfs is not mounted (`mount | grep securityfs`), run \
+                 `sudo mount -t securityfs securityfs /sys/kernel/security`, otherwise rerun \
+                 `sudo actplane doctor`"
             .to_string(),
         Some(list) if lsm_list_has_bpf(list) => {
             format!("✓ BPF-LSM: active ({})", list.trim())
@@ -2616,6 +2618,7 @@ mod tests {
         let unreadable = bpf_lsm_status_line(None, None);
         assert!(unreadable.contains("cannot read /sys/kernel/security/lsm"));
         assert!(!unreadable.contains("reboot pending"));
+        assert!(unreadable.contains("mount -t securityfs securityfs /sys/kernel/security"));
         assert_eq!(
             bpf_lsm_status_line(Some("capability,landlock,yama,bpf,ima\n"), None),
             "✓ BPF-LSM: active (capability,landlock,yama,bpf,ima)"
