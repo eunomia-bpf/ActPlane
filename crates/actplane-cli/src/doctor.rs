@@ -2352,21 +2352,15 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
         println!("✗ eBPF privilege: run/watch needs sudo or CAP_BPF+CAP_SYS_ADMIN");
     }
 
-    let lsm = active_lsms().unwrap_or_default();
-    if lsm_list_has_bpf(&lsm) {
-        println!("✓ BPF-LSM: active ({})", lsm.trim());
-    } else if let Some(source) = bpf_lsm_configured_for_next_boot() {
-        println!(
-            "⚠ BPF-LSM: configured for next boot in {}; reboot pending ({})",
-            source.display(),
-            lsm.trim()
-        );
-    } else {
-        println!(
-            "⚠ BPF-LSM: not active; `block` rules will not fire ({})",
-            lsm.trim()
-        );
-    }
+    let lsm = active_lsms();
+    let next_boot = match lsm.as_deref() {
+        Some(list) if !lsm_list_has_bpf(list) => bpf_lsm_configured_for_next_boot(),
+        _ => None,
+    };
+    println!(
+        "{}",
+        bpf_lsm_status_line(lsm.as_deref(), next_boot.as_deref())
+    );
 
     println!("\nNext commands:");
     println!("  actplane compile");
@@ -2551,6 +2545,32 @@ fn active_lsms() -> Option<String> {
     std::fs::read_to_string("/sys/kernel/security/lsm").ok()
 }
 
+/// `active` is the content of /sys/kernel/security/lsm, or `None` when it could
+/// not be read; only a list that was actually read can say "not active".
+fn bpf_lsm_status_line(active: Option<&str>, next_boot: Option<&Path>) -> String {
+    match active {
+        None => "⚠ BPF-LSM: cannot read /sys/kernel/security/lsm, so the active LSM list \
+                 is unknown; if securityfs is not mounted (`mount | grep securityfs`), run \
+                 `sudo mount -t securityfs securityfs /sys/kernel/security`, otherwise rerun \
+                 `sudo actplane doctor`"
+            .to_string(),
+        Some(list) if lsm_list_has_bpf(list) => {
+            format!("✓ BPF-LSM: active ({})", list.trim())
+        }
+        Some(list) => match next_boot {
+            Some(source) => format!(
+                "⚠ BPF-LSM: configured for next boot in {}; reboot pending ({})",
+                source.display(),
+                list.trim()
+            ),
+            None => format!(
+                "⚠ BPF-LSM: not active; `block` rules will not fire ({})",
+                list.trim()
+            ),
+        },
+    }
+}
+
 fn lsm_list_has_bpf(lsms: &str) -> bool {
     lsms.split(',').any(|name| name.trim() == "bpf")
 }
@@ -2590,5 +2610,26 @@ mod tests {
         assert!(!text_has_bpf_lsm_arg(
             "BOOT_IMAGE=/vmlinuz lsm=landlock,lockdown,yama,bpfish"
         ));
+    }
+
+    #[test]
+    fn bpf_lsm_status_does_not_report_unreadable_list_as_reboot_pending() {
+        let cmdline = Path::new("/proc/cmdline");
+        let unreadable = bpf_lsm_status_line(None, None);
+        assert!(unreadable.contains("cannot read /sys/kernel/security/lsm"));
+        assert!(!unreadable.contains("reboot pending"));
+        assert!(unreadable.contains("mount -t securityfs securityfs /sys/kernel/security"));
+        assert_eq!(
+            bpf_lsm_status_line(Some("capability,landlock,yama,bpf,ima\n"), None),
+            "✓ BPF-LSM: active (capability,landlock,yama,bpf,ima)"
+        );
+        assert!(
+            bpf_lsm_status_line(Some("capability,landlock"), Some(cmdline))
+                .contains("configured for next boot in /proc/cmdline; reboot pending")
+        );
+        assert!(
+            bpf_lsm_status_line(Some("capability,landlock"), None)
+                .starts_with("⚠ BPF-LSM: not active")
+        );
     }
 }
