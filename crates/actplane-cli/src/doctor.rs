@@ -10,7 +10,7 @@ use crate::config::{
     feedback_paths, load_policy, resolve_policy,
 };
 use crate::dsl::ast::{Clause, Cond, Effect, Expr, Kind, Op, Policy, Source};
-use crate::runtime::{have_bpf_caps, passwordless_sudo_available};
+use crate::runtime::{have_bpf_caps, non_initial_pid_namespace, passwordless_sudo_available};
 use crate::setup::{codex_hook_has_actplane_command, project_mcp_auto_attach_ok};
 use crate::{Result, dsl};
 use actplane_runtime::PolicyInput;
@@ -2334,6 +2334,16 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
             let cwd = std::env::current_dir()?;
             doctor_agent_files(&cwd, &mut problems);
         }
+    }
+
+    if let Some(ino) = non_initial_pid_namespace() {
+        problems += 1;
+        println!(
+            "✗ PID namespace: pid:[{ino}] is not the initial one; the eBPF engine cannot \
+             match processes started here (run ActPlane from the host's initial PID namespace)"
+        );
+    } else {
+        println!("✓ PID namespace: initial");
     }
 
     if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {

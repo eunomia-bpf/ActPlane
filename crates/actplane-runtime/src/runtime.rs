@@ -60,6 +60,7 @@ pub async fn watch_policy_for_pid(
     parent_domain: bool,
     attach_pid: i32,
 ) -> Result<i32> {
+    warn_if_non_initial_pid_namespace();
     if parent_domain {
         return Err(
             "--parent-domain is not supported by the pinned singleton engine yet; it would \
@@ -933,6 +934,7 @@ pub fn start_mcp_auto_attach(cli: &PolicyInput) -> Result<AttachGuard> {
     if attach_pid <= 1 {
         return Err(format!("invalid parent pid for auto-attach: {attach_pid}").into());
     }
+    warn_if_non_initial_pid_namespace();
 
     require_bpf_caps_or_elevate_with_env(
         cli.internal_elevated,
@@ -1131,6 +1133,36 @@ pub fn passwordless_sudo_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Inode of the kernel's initial PID namespace (`PROC_PID_INIT_INO`); the same on every kernel.
+const INITIAL_PID_NAMESPACE_INODE: u64 = 0xEFFF_FFFC;
+
+/// The kernel engine sees every process by its pid in the initial PID
+/// namespace, while ActPlane seeds the pids it sees itself. Outside the initial
+/// namespace (a WSL2 distribution, a container without `--pid=host`) the two
+/// never match, so no rule can fire. Returns that namespace's inode then.
+pub fn non_initial_pid_namespace() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino = std::fs::metadata("/proc/self/ns/pid").ok()?.ino();
+        (ino != INITIAL_PID_NAMESPACE_INODE).then_some(ino)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn warn_if_non_initial_pid_namespace() {
+    if let Some(ino) = non_initial_pid_namespace() {
+        eprintln!(
+            "actplane: warning: running in PID namespace pid:[{ino}], not the initial one; \
+             the eBPF engine cannot match the processes started or attached here, so no \
+             rule will fire. Run ActPlane from the host's initial PID namespace."
+        );
+    }
+}
+
 /// If we lack BPF caps, try passwordless sudo to re-exec ourselves elevated.
 /// Returns Ok(()) if we already have caps; otherwise re-execs or exits with an error.
 fn require_bpf_caps_or_elevate(already_elevated: bool) -> Result<()> {
@@ -1272,6 +1304,7 @@ pub async fn run_command(cli: &PolicyInput, cmd: &[String], parent_domain: bool)
         );
     }
     require_bpf_caps_or_elevate(cli.internal_elevated)?;
+    warn_if_non_initial_pid_namespace();
     let loaded = load_policy(cli)?;
     let policy = policy_source(&loaded, cli.domain.as_deref())?;
     let compiled = dsl::compile_str(&policy)?;
@@ -1441,6 +1474,7 @@ pub async fn run_child_command(
     cmd: &[String],
 ) -> Result<i32> {
     require_bpf_caps_or_elevate(cli.internal_elevated)?;
+    warn_if_non_initial_pid_namespace();
     if cmd.is_empty() {
         return Err("run requires a command".into());
     }
