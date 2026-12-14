@@ -1846,6 +1846,8 @@ static __always_inline int te_handle_file_event(pid_t pid, const char *target,
 		current_labels |= te_file_labels_domain(fid, target, pid, current_domain_id);
 	}
 
+	bpf_printk("DIAG fev pid=%d acc=%u dom=%u", pid, access, current_domain_id);
+	bpf_printk("DIAG fev pid=%d gl=%llu cl=%llu", pid, global_labels, current_labels);
 	eval->pid = pid;
 	eval->global_labels = global_labels;
 	eval->current_labels = current_labels;
@@ -2822,6 +2824,9 @@ static __noinline int handle_open_exit(long ret)
 		}
 		if (policy_features & TE_POLICY_FILE_FLOW)
 			te_materialize_file_source(pid, &scratch->fid, scratch->path);
+		bpf_printk("DIAG open pid=%d fd=%ld ino=%llu", pid, ret, scratch->fid.ino);
+		bpf_printk("DIAG open pid=%d path=%s acc=%u", pid, scratch->path, scratch->access);
+		bpf_printk("DIAG open pid=%d pathino=%llu dev=%u", pid, scratch->path_fid.ino, scratch->fid.dev);
 		if (scratch->remember_fd)
 			te_store_fd_with_current_file(pid, (int)ret, scratch->path,
 						      &scratch->fid);
@@ -3433,6 +3438,9 @@ static __always_inline int handle_io_exit_write(long ret)
 		struct fd_ref *ref = te_lookup_fd(pid, fd);
 		__u32 *peer_ip = 0;
 
+		bpf_printk("DIAG write pid=%d fd=%d ref=%d", pid, fd, ref ? 1 : 0);
+		if (ref)
+			bpf_printk("DIAG write pid=%d ino=%llu feat=%u", pid, ref->fid.ino, policy_features);
 		if (ref && (policy_features & TE_POLICY_FILE_FLOW))
 			te_write_flow(pid, &ref->fid, ref->path);
 		if (policy_features & TE_POLICY_FILE_FLOW)
@@ -3824,7 +3832,10 @@ static __always_inline int handle_dup_exit(long ret)
 		int newfd = (int)ret;
 		if (newfd != p->oldfd)
 			te_delete_fd(pid, newfd);
+		bpf_printk("DIAG dup pid=%d old=%d new=%d", pid, p->oldfd, newfd);
+		bpf_printk("DIAG dup pid=%d oldref=%d", pid, te_lookup_fd(pid, p->oldfd) ? 1 : 0);
 		te_copy_fd(pid, p->oldfd, newfd);
+		bpf_printk("DIAG dup pid=%d newref=%d", pid, te_lookup_fd(pid, newfd) ? 1 : 0);
 		te_copy_sockfd(pid, p->oldfd, newfd);
 	}
 	bpf_map_delete_elem(&ts_duppend, &tid);
@@ -3835,8 +3846,10 @@ SEC("tp/syscalls/sys_enter_close")
 int trace_close(struct trace_event_raw_sys_enter *ctx)
 {
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (te_pid_active(pid))
+	if (te_pid_active(pid)) {
+		bpf_printk("DIAG close pid=%d fd=%d", pid, (int)ctx->args[0]);
 		te_delete_fd(pid, (int)ctx->args[0]);
+	}
 	return 0;
 }
 

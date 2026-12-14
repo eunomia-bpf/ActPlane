@@ -1858,6 +1858,8 @@ static __always_inline void te_read_domain(pid_t pid, struct file_id *fid,
 
 	te_collect_file_updates(&u);
 	__u64 src_labels = u.add;
+	bpf_printk("DIAG read pid=%d dom=%u ino=%llu", pid, domain_id, fid->ino);
+	bpf_printk("DIAG read pid=%d fl=%llu src=%llu", pid, file_labels, src_labels);
 	te_add_labels_domain(pid, domain_id, file_labels | src_labels);
 	if (file_labels)
 		te_copy_file_prov_to_proc(pid, fdom, file_labels);
@@ -1946,6 +1948,7 @@ static long te_read_domains_cb(__u32 i, void *_ctx)
 	domain_id = te_domain_for_depth(c->pid, (int)i);
 	if (i > 0 && !domain_id)
 		return 1;
+	bpf_printk("DIAG cb pid=%d i=%u dom=%u", c->pid, i, domain_id);
 	te_read_domain(c->pid, &c->fid, p->path, domain_id);
 	return 0;
 }
@@ -1983,6 +1986,8 @@ static __always_inline void te_write_flow_domain(pid_t pid, struct file_id *fid,
 	};
 	te_collect_file_updates(&u);
 	__u64 pl = te_labels_for_domain(pid, domain_id);
+	bpf_printk("DIAG wflow pid=%d dom=%u ino=%llu", pid, domain_id, fid->ino);
+	bpf_printk("DIAG wflow pid=%d pl=%llu dev=%u", pid, pl, fid->dev);
 	if (!u.gates && !u.invals && !pl)
 		return;
 	pid_t r = te_root(pid);
@@ -2024,6 +2029,7 @@ static long te_write_flow_domains_cb(__u32 i, void *_ctx)
 	domain_id = te_domain_for_depth(c->pid, (int)i);
 	if (i > 0 && !domain_id)
 		return 1;
+	bpf_printk("DIAG cb pid=%d i=%u dom=%u", c->pid, i, domain_id);
 	te_write_flow_domain(c->pid, &c->fid, p->path, domain_id);
 	return 0;
 }

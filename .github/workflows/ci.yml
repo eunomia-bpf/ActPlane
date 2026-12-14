@@ -6,18 +6,13 @@ on:
 
 jobs:
   probe:
-    name: Probe ${{ matrix.leg }}
+    name: Probe file-label trace
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        leg: [head, memcpy, copy-target, fnv-loop, contains-loop, domain-walk]
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: "recursive"
-          fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
@@ -26,31 +21,45 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libelf1 libelf-dev zlib1g-dev libclang-dev python3-yaml \
-            make git clang llvm pkg-config build-essential
-      - name: Show kernel
-        run: uname -a; clang --version | head -1
-      - name: Revert one source change of the pull request
+            make git clang llvm pkg-config build-essential strace
+      - name: Show kernel and shell syscalls
         run: |
-          set -eux
-          src() { git "$@" -- bpf/process.bpf.c bpf/taint_engine.bpf.h; }
-          case "${{ matrix.leg }}" in
-            head) ;;
-            memcpy) src show --format= c9332aae | git apply -R ;;
-            copy-target) src show --format= ea59f055 | git apply -R ;;
-            fnv-loop) src show --format= 932dc71d | git apply -R ;;
-            contains-loop) src show --format= e23b5bc8 | git apply -R ;;
-            domain-walk) src diff e23b5bc8 2b745995 | git apply -R ;;
-          esac
-          git diff --stat
+          uname -a; clang --version | head -1; ls -l /bin/sh
+          d=$(mktemp -d); cd "$d"; echo secret > src
+          strace -f -e trace=open,openat,dup,dup2,dup3,fcntl,write,close /bin/sh -c "exec 3> out; read _ < src; echo copied >&3" 2>&1 | grep -v '\.so' | tail -25
       - name: Build BPF and use the fresh object
         run: |
           make -C bpf process .output/process-legacy.bpf.o
           cp bpf/.output/process.bpf.o bpf/prebuilt/process.bpf.o
           cp bpf/.output/process-legacy.bpf.o bpf/prebuilt/process-legacy.bpf.o
-      - name: Live tracepoint file-flow tests
+      - name: Build tests
         run: |
           mkdir -p "$RUNNER_TEMP/c" "$RUNNER_TEMP/t"
           sudo -E env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$RUNNER_TEMP/c" \
             "RUSTUP_HOME=$HOME/.rustup" "CARGO_TARGET_DIR=$RUNNER_TEMP/t" \
-            cargo test --locked -p ebpf-ifc-engine --lib -- --ignored --test-threads=1 --nocapture \
-            tracepoint_ object_label_open
+            cargo test --locked -p ebpf-ifc-engine --lib --no-run
+      - name: Traced tests
+        run: |
+          T=/sys/kernel/tracing
+          [ -e $T/trace ] || T=/sys/kernel/debug/tracing
+          echo 16384 | sudo tee $T/buffer_size_kb >/dev/null
+          mkdir -p "$RUNNER_TEMP/out"
+          for t in tracepoint_fd_write_after_late_read_propagates_file_label_smoke \
+                   object_label_open_violation_reports_file_provenance_smoke \
+                   tracepoint_sendfile_fd_flow_smoke \
+                   tracepoint_recv_endpoint_source_taints_reader_smoke; do
+            echo "::group::$t"
+            echo | sudo tee $T/trace >/dev/null
+            sudo -E env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$RUNNER_TEMP/c" \
+              "RUSTUP_HOME=$HOME/.rustup" "CARGO_TARGET_DIR=$RUNNER_TEMP/t" \
+              cargo test --locked -p ebpf-ifc-engine --lib -- --ignored --test-threads=1 --nocapture --exact "tests::$t" || true
+            sudo cat $T/trace | grep DIAG > "$RUNNER_TEMP/out/$t.txt" || true
+            wc -l "$RUNNER_TEMP/out/$t.txt"
+            grep -E ' sh-| true-|hit' "$RUNNER_TEMP/out/$t.txt" | head -300 || true
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diag-trace
+          path: ${{ runner.temp }}/out
