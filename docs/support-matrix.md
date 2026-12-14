@@ -182,6 +182,27 @@ or project MCP auto-attach:
 actplane init --with-mcp
 ```
 
+## Troubleshooting: An Operation Proceeded
+
+When an operation you expected ActPlane to stop went through:
+
+1. Run `actplane doctor`. Its "Enforcement modes" section says whether
+   pre-operation `block` is available on this host and lists every `block`
+   clause of the policy that cannot pre-deny here, with the reason.
+2. If `block` is unavailable, BPF-LSM is not active (or
+   `ACTPLANE_FORCE_TRACEPOINT` is set): those `block` rules do not fire.
+   Enable BPF-LSM, or change the clause to `kill` (post-operation termination)
+   or `notify` (report only).
+3. An argv-sensitive rule such as `block exec "git" "push"` never pre-denies,
+   even with BPF-LSM, because argv is only visible after exec. Use
+   `kill exec "git" "push"`.
+4. Check how the agent was started. `actplane run` covers it from process
+   start, `actplane mcp --auto-attach-parent` from when the agent starts the
+   MCP server, and `actplane attach --pid` only from the attach onward (see
+   Attach Limits above).
+5. Run `actplane compile --explain` for each clause's requested effect, its
+   effective enforcement and timing, and the lowered kernel matchers.
+
 ## Recommended Rollout
 
 1. Generate or choose a policy.
