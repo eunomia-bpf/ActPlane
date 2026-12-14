@@ -45,9 +45,7 @@ jobs:
           echo 16384 | sudo tee $T/buffer_size_kb >/dev/null
           mkdir -p "$RUNNER_TEMP/out"
           for t in tracepoint_fd_write_after_late_read_propagates_file_label_smoke \
-                   object_label_open_violation_reports_file_provenance_smoke \
-                   tracepoint_sendfile_fd_flow_smoke \
-                   tracepoint_recv_endpoint_source_taints_reader_smoke; do
+                   tracepoint_sendfile_fd_flow_smoke; do
             echo "::group::$t"
             echo | sudo tee $T/trace >/dev/null
             sudo -E env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$RUNNER_TEMP/c" \
@@ -55,7 +53,7 @@ jobs:
               cargo test --locked -p ebpf-ifc-engine --lib -- --ignored --test-threads=1 --nocapture --exact "tests::$t" || true
             sudo cat $T/trace | grep DIAG > "$RUNNER_TEMP/out/$t.txt" || true
             wc -l "$RUNNER_TEMP/out/$t.txt"
-            grep -E ' sh-| true-|hit' "$RUNNER_TEMP/out/$t.txt" | head -300 || true
+            grep -E 'DIAG (stash|oexit|open|dup|write|fev)' "$RUNNER_TEMP/out/$t.txt" | head -600 || true
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@v4

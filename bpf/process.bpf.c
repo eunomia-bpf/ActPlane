@@ -2781,7 +2781,8 @@ static __always_inline int stash_open(const void *path_ptr, unsigned int flags,
 
 	if (!te_pid_active(pid))
 		return 0;
-	bpf_map_update_elem(&ts_openpend, &tid, &p, BPF_ANY);
+	long uerr = bpf_map_update_elem(&ts_openpend, &tid, &p, BPF_ANY);
+	bpf_printk("DIAG stash pid=%d tid=%u err=%ld", pid, (__u32)tid, uerr);
 	return 0;
 }
 
@@ -2792,6 +2793,8 @@ static __noinline int handle_open_exit(long ret)
 	struct open_pend *p = bpf_map_lookup_elem(&ts_openpend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 
+	if (te_pid_active(pid))
+		bpf_printk("DIAG oexit pid=%d tid=%u p=%d", pid, (__u32)tid, p ? 1 : 0);
 	if (!p || !scratch)
 		return 0;
 	__builtin_memset(scratch, 0, sizeof(*scratch));
@@ -2799,13 +2802,16 @@ static __noinline int handle_open_exit(long ret)
 	scratch->flags = p->flags;
 	scratch->remember_fd = p->remember_fd;
 	bpf_map_delete_elem(&ts_openpend, &tid);
+	bpf_printk("DIAG oexit pid=%d ret=%ld act=%d", pid, ret, te_pid_active(pid));
 	/* On success the kernel has copied the path in, so the user page is now
 	 * resident and the read in te_handle_file is reliable. */
 	if (ret >= 0 && te_pid_active(pid)) {
 		if (te_resolve_file_ref(TE_REF_USER_PATH,
 				(const void *)scratch->path_ptr,
-				0, scratch->path, sizeof(scratch->path)) != 0)
+				0, scratch->path, sizeof(scratch->path)) != 0) {
+			bpf_printk("DIAG oexit pid=%d ret=%ld pathfail", pid, ret);
 			return 0;
+		}
 		te_resolve_file_id(TE_REF_USER_PATH,
 				   (const void *)scratch->path_ptr, 0,
 				   scratch->path, &scratch->fid);
