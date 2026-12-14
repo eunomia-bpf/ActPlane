@@ -1990,6 +1990,19 @@ fn backend_support_warnings(
     lsm_bpf: bool,
 ) -> Vec<BackendWarning> {
     let mut warnings = Vec::new();
+    for xform in &policy.xforms {
+        if !dsl::gate_is_identity(&xform.gate) {
+            warnings.push(BackendWarning {
+                code: "gate_name_based",
+                message: format!(
+                    "{} {} by exec \"{}\" is name-based: any executed file with that name counts, including a copy the agent makes; use the gate's absolute path, outside every path the confined domain can write, to bind it to that file.",
+                    if xform.endorse { "endorse" } else { "declassify" },
+                    xform.label,
+                    xform.gate
+                ),
+            });
+        }
+    }
     for source in &policy.sources {
         if source.kind == Kind::Endpoint && !endpoint_pattern_supported(compiled, &source.pattern) {
             let (_, reason, _) = endpoint_support_detail(compiled, &source.pattern, "source");
@@ -2590,5 +2603,22 @@ mod tests {
         assert!(!text_has_bpf_lsm_arg(
             "BOOT_IMAGE=/vmlinuz lsm=landlock,lockdown,yama,bpfish"
         ));
+    }
+
+    #[test]
+    fn name_based_gates_are_warned() {
+        let src = r#"
+            endorse REVIEWED by exec "**/human-approve"
+            declassify SECRET by exec "/usr/local/bin/redact"
+        "#;
+        let parsed = crate::dsl::parse::parse(src).expect("parse gates");
+        let compiled = crate::dsl::compile_str(src).expect("compile gates");
+        let warns: Vec<_> = backend_support_warnings(&parsed, &compiled, true)
+            .into_iter()
+            .filter(|w| w.code == "gate_name_based")
+            .collect();
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].message.contains("**/human-approve"));
+        assert!(warns[0].message.contains("copy"));
     }
 }

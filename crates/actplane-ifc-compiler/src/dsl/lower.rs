@@ -23,6 +23,9 @@ const M_PREFIX: u8 = 1;
 const M_SUFFIX: u8 = 2;
 const M_ANY: u8 = 3;
 const M_CONTAINS: u8 = 4;
+/// Flag on endorse/declassify gate updates: match the file exec opened, not
+/// the caller-chosen comm/argv[0] (TAINT_MATCH_EXE_FILE in bpf/taint.h).
+const M_EXE_FILE: u8 = 0x80;
 const MAX_CONTAINS_LITERAL: usize = 16; // mirrors TAINT_SUF_MAX in bpf/taint.h
 const OP_EXEC: u8 = 0;
 const OP_OPEN: u8 = 1;
@@ -53,6 +56,10 @@ struct CUpdate {
     ipv4_mask: u32,
     gate_exit_code: i32,
     domain_id: u32,
+    /// Identity of an absolute gate path; filled by the engine loader, which
+    /// stat()s `target` when the policy is installed.
+    exe_ino: u64,
+    exe_dev: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -143,6 +150,28 @@ fn shorten_repo_relative_exact_literal(path: &str) -> String {
         return shorten_contains_literal(&format!("{}/", parent));
     }
     shorten_contains_literal(path)
+}
+
+/// True when an endorse/declassify gate names one file: an absolute path
+/// with no glob. The engine binds such a gate to that file's inode when the
+/// policy is installed; any other gate matches the name of the executed file.
+pub fn gate_is_identity(pat: &str) -> bool {
+    pat.starts_with('/') && !pat.contains('*')
+}
+
+/// (match, literal) lowering for endorse/declassify gates.
+fn lower_gate(pat: &str) -> Result<(u8, String), String> {
+    if gate_is_identity(pat) {
+        if pat.len() >= PAT {
+            return Err(format!(
+                "gate path `{pat}` is longer than {} bytes",
+                PAT - 1
+            ));
+        }
+        return Ok((M_EXACT | M_EXE_FILE, pat.to_string()));
+    }
+    let (m, lit) = lower_exec(pat);
+    Ok((m | M_EXE_FILE, lit))
 }
 
 /// (match, literal) lowering for path patterns.
@@ -269,6 +298,47 @@ mod tests {
             lower_path("/tmp/guarded/file.txt"),
             (M_EXACT, "/tmp/guarded/file.txt".into())
         );
+    }
+
+    #[test]
+    fn gates_match_the_executed_file() {
+        let pol = crate::dsl::parse::parse(
+            r#"
+            endorse REVIEWED by exec "/usr/local/bin/human-approve"
+            declassify SECRET by exec "**/redact"
+            "#,
+        )
+        .expect("parse gates");
+        let compiled = compile(&pol).expect("compile gates");
+        let cfg: CConfig =
+            unsafe { std::ptr::read_unaligned(compiled.bytes.as_ptr() as *const CConfig) };
+        assert_eq!(cfg.n_updates, 2);
+        let abs = &cfg.updates[0];
+        assert_eq!(abs.op, OP_EXEC);
+        assert_eq!(abs.m, M_EXACT | M_EXE_FILE);
+        assert!(pat_eq(&abs.target, "/usr/local/bin/human-approve"));
+        // The engine loader fills the identity when it installs the policy.
+        assert_eq!((abs.exe_dev, abs.exe_ino), (0, 0));
+        assert_eq!(abs.add, compiled.labels["REVIEWED"]);
+        let glob = &cfg.updates[1];
+        assert_eq!(glob.m, M_EXACT | M_EXE_FILE);
+        assert!(pat_eq(&glob.target, "redact"));
+        assert_eq!(glob.del, compiled.labels["SECRET"]);
+        assert_eq!((glob.exe_dev, glob.exe_ino), (0, 0));
+    }
+
+    #[test]
+    fn gate_identity_needs_an_absolute_path_without_glob() {
+        assert!(gate_is_identity("/usr/local/bin/human-approve"));
+        assert!(!gate_is_identity("**/human-approve"));
+        assert!(!gate_is_identity("/opt/tools/*/approve"));
+        assert!(!gate_is_identity("human-approve"));
+        assert_eq!(
+            lower_gate("/opt/approve*"),
+            Ok((M_PREFIX | M_EXE_FILE, "approve".into()))
+        );
+        let long = format!("/{}", "a".repeat(PAT));
+        assert!(lower_gate(&long).unwrap_err().contains("longer than"));
     }
 
     #[test]
@@ -520,6 +590,8 @@ impl Ctx {
             ipv4_mask: spec.ipv4_mask,
             gate_exit_code: spec.gate_exit_code,
             domain_id: 0,
+            exe_ino: 0,
+            exe_dev: 0,
         };
         set_pat(&mut u.target, spec.target);
         if !spec.arg.is_empty() {
@@ -916,7 +988,7 @@ pub fn compile_with_labels(
     }
     for x in &pol.xforms {
         let bit = ctx.label_bit(&x.label)?;
-        let (m, lit) = lower_exec(&x.gate);
+        let (m, lit) = lower_gate(&x.gate)?;
         ctx.add_update(UpdateSpec {
             op: OP_EXEC,
             m,
