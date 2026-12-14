@@ -3057,6 +3057,40 @@ int trace_truncate_exit(struct trace_event_raw_sys_exit *ctx)
 }
 /* renameat2 is already hooked below (sys_enter_renameat2 -> write on new path). */
 
+/* PROBE: the same open-family stash from raw_syscalls/sys_enter, which carries
+ * no user-string field. On the 7.0 runner the per-syscall sys_enter_openat
+ * program never reaches stash_open off CPU 0; this shows whether the raw event
+ * does. x86_64 syscall numbers. */
+SEC("tp/raw_syscalls/sys_enter")
+int trace_raw_open_enter(struct trace_event_raw_sys_enter *ctx)
+{
+#if defined(__TARGET_ARCH_x86)
+	long id = ctx->id;
+	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+
+	if (id != 257 && id != 2 && id != 437 && id != 85 && id != 76)
+		return 0;
+	if (!te_pid_active(pid))
+		return 0;
+	bpf_printk("DIAG rawenter pid=%d id=%ld", pid, id);
+	if (id == 257)
+		return stash_open((const void *)ctx->args[1], (unsigned int)ctx->args[2], 1);
+	if (id == 2)
+		return stash_open((const void *)ctx->args[0], (unsigned int)ctx->args[1], 1);
+	if (id == 437) {
+		struct open_how how = {};
+		bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
+		return stash_open((const void *)ctx->args[1], (unsigned int)how.flags, 1);
+	}
+	if (id == 85)
+		return stash_open((const void *)ctx->args[0], O_WRONLY | O_CREAT | O_TRUNC, 1);
+	return stash_open((const void *)ctx->args[0], O_WRONLY, 0);
+#else
+	(void)ctx;
+	return 0;
+#endif
+}
+
 SEC("tp/syscalls/sys_enter_pipe")
 int trace_pipe(struct trace_event_raw_sys_enter *ctx)
 {

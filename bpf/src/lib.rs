@@ -717,6 +717,12 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::Core,
     },
     TracepointSpec {
+        name: "trace_raw_open_enter",
+        category: "raw_syscalls",
+        event: "sys_enter",
+        need: TracepointNeed::FileOpen,
+    },
+    TracepointSpec {
         name: "trace_openat",
         category: "syscalls",
         event: "sys_enter_openat",

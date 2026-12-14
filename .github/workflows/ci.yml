@@ -27,6 +27,19 @@ jobs:
           uname -a; clang --version | head -1; ls -l /bin/sh
           d=$(mktemp -d); cd "$d"; echo secret > src
           strace -f -e trace=open,openat,dup,dup2,dup3,fcntl,write,close /bin/sh -c "exec 3> out; read _ < src; echo copied >&3" 2>&1 | grep -v '\.so' | tail -25
+      - name: Kernel syscall events per CPU
+        run: |
+          T=/sys/kernel/tracing
+          [ -e $T/trace ] || T=/sys/kernel/debug/tracing
+          nproc
+          sudo cat $T/events/syscalls/sys_enter_openat/format
+          sudo cat $T/events/syscalls/sys_enter_close/format | tail -8
+          echo | sudo tee $T/trace >/dev/null
+          echo 1 | sudo tee $T/events/syscalls/sys_enter_openat/enable $T/events/syscalls/sys_enter_close/enable >/dev/null
+          for c in $(seq 0 $(( $(nproc) - 1 ))); do taskset -c $c cat /etc/hostname >/dev/null; done
+          echo 0 | sudo tee $T/events/syscalls/sys_enter_openat/enable $T/events/syscalls/sys_enter_close/enable >/dev/null
+          echo "ftrace events from cat, by CPU and event:"
+          sudo cat $T/trace | grep ' cat-' | awk '{print $2, $5}' | sort | uniq -c
       - name: Build BPF and use the fresh object
         run: |
           make -C bpf process .output/process-legacy.bpf.o
@@ -44,8 +57,7 @@ jobs:
           [ -e $T/trace ] || T=/sys/kernel/debug/tracing
           echo 16384 | sudo tee $T/buffer_size_kb >/dev/null
           mkdir -p "$RUNNER_TEMP/out"
-          for t in tracepoint_fd_write_after_late_read_propagates_file_label_smoke \
-                   tracepoint_sendfile_fd_flow_smoke; do
+          for t in tracepoint_fd_write_after_late_read_propagates_file_label_smoke; do
             echo "::group::$t"
             echo | sudo tee $T/trace >/dev/null
             sudo -E env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$RUNNER_TEMP/c" \
@@ -53,9 +65,16 @@ jobs:
               cargo test --locked -p ebpf-ifc-engine --lib -- --ignored --test-threads=1 --nocapture --exact "tests::$t" || true
             sudo cat $T/trace | grep DIAG > "$RUNNER_TEMP/out/$t.txt" || true
             wc -l "$RUNNER_TEMP/out/$t.txt"
-            grep -E 'DIAG (stash|oexit|open|dup|write|fev)' "$RUNNER_TEMP/out/$t.txt" | head -600 || true
+            grep -E 'DIAG (rawenter|stash|oexit|open|dup|write|fev)' "$RUNNER_TEMP/out/$t.txt" | head -600 || true
+            echo "DIAG lines by CPU and kind:"
+            awk '{for(i=1;i<=NF;i++) if($i=="DIAG"){print $2, $(i+1); break}}' "$RUNNER_TEMP/out/$t.txt" | sort | uniq -c
             echo "::endgroup::"
           done
+      - name: Tracepoint and object-label live tests
+        run: |
+          sudo -E env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$RUNNER_TEMP/c" \
+            "RUSTUP_HOME=$HOME/.rustup" "CARGO_TARGET_DIR=$RUNNER_TEMP/t" \
+            cargo test --locked -p ebpf-ifc-engine --lib -- --ignored --test-threads=1 tests::tracepoint_ tests::object_label_open 2>&1 | grep -E '^test |test result' || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
