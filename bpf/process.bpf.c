@@ -2982,10 +2982,150 @@ static __always_inline int handle_accept_exit(long ret)
 	return 0;
 }
 
-SEC("tp/syscalls/sys_enter_openat")
-int trace_openat(struct trace_event_raw_sys_enter *ctx)
+/* Enter hooks for syscalls whose sys_enter_<name> event copies user memory.
+ *
+ * On 7.0 kernels, perf_syscall_enter() copies the user path or buffer of
+ * these events (write, pwrite64, and the path-taking syscalls) before it runs
+ * the attached BPF programs, and on the CI runners those programs then run
+ * only on CPU 0: tasks on other CPUs lost every openat and write. Linux
+ * 57918341dd19 ("bpf: Add sleepable support for classic tracepoint programs")
+ * moved the BPF call ahead of the copy. raw_syscalls/sys_enter has no
+ * user-memory field, so these hooks dispatch from it by syscall number on
+ * every kernel. The matching sys_exit_<name> programs are unchanged. */
+#if defined(__TARGET_ARCH_x86)
+#define TE_NR_write 1
+#define TE_NR_open 2
+#define TE_NR_truncate 76
+#define TE_NR_rename 82
+#define TE_NR_creat 85
+#define TE_NR_unlink 87
+#define TE_NR_openat 257
+#define TE_NR_unlinkat 263
+#define TE_NR_renameat 264
+#define TE_NR_renameat2 316
+#define TE_NR_openat2 437
+#else
+/* asm-generic numbers (arm64, riscv, loongarch), which have no open, creat,
+ * unlink or rename. 38 is renameat where the architecture has it and unused
+ * elsewhere. */
+#define TE_NR_write 64
+#define TE_NR_truncate 45
+#define TE_NR_unlinkat 35
+#define TE_NR_renameat 38
+#define TE_NR_openat 56
+#define TE_NR_renameat2 276
+#define TE_NR_openat2 437
+#endif
+
+/* raw_syscalls/sys_enter also fires for 32-bit compat syscalls, whose numbers
+ * differ; the per-syscall events never did. */
+static __always_inline bool te_raw_enter_native(void)
 {
-	return stash_open((const void *)ctx->args[1], (unsigned int)ctx->args[2], 1);
+#if defined(__TARGET_ARCH_x86)
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+
+	if (bpf_core_field_exists(task->thread_info.status) &&
+	    (BPF_CORE_READ(task, thread_info.status) & 0x0002 /* TS_COMPAT */))
+		return false;
+#endif
+	return true;
+}
+
+SEC("tp/raw_syscalls/sys_enter")
+int trace_raw_open_enter(struct trace_event_raw_sys_enter *ctx)
+{
+	long id = ctx->id;
+	const void *path;
+	unsigned int flags;
+
+	if (id == TE_NR_openat) {
+		path = (const void *)ctx->args[1];
+		flags = (unsigned int)ctx->args[2];
+#ifdef TE_NR_open
+	} else if (id == TE_NR_open) {
+		path = (const void *)ctx->args[0];
+		flags = (unsigned int)ctx->args[1];
+#endif
+	} else if (id == TE_NR_openat2) {
+		/* openat2(dfd, path, struct open_how *, size): flags live in
+		 * open_how, not a scalar arg. */
+		struct open_how how = {};
+
+		bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
+		path = (const void *)ctx->args[1];
+		flags = (unsigned int)how.flags;
+	} else {
+		return 0;
+	}
+	if (!te_raw_enter_native())
+		return 0;
+	return stash_open(path, flags, 1);
+}
+
+static __always_inline bool te_is_write_path_nr(long id)
+{
+	switch (id) {
+#ifdef TE_NR_creat
+	case TE_NR_creat:
+	case TE_NR_unlink:
+	case TE_NR_rename:
+#endif
+	case TE_NR_truncate:
+	case TE_NR_unlinkat:
+	case TE_NR_renameat:
+	case TE_NR_renameat2:
+		return true;
+	}
+	return false;
+}
+
+/* Own frames, so the dispatcher below does not add their stacks together. */
+static __noinline int te_raw_unlink(const void *path)
+{
+	return te_handle_file(TE_REF_USER_PATH, path, 0, TE_ACCESS_WRITE,
+			      te_tracepoint_mode());
+}
+
+static __noinline int te_raw_rename(const void *old_path,
+				    const void *new_path, __u32 flags)
+{
+	return te_stash_rename_user_paths(old_path, new_path, flags,
+					  te_tracepoint_mode());
+}
+
+/* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC) and
+ * truncate(path, len) are file writes; unlink and rename write their paths. */
+SEC("tp/raw_syscalls/sys_enter")
+int trace_raw_write_path_enter(struct trace_event_raw_sys_enter *ctx)
+{
+	long id = ctx->id;
+
+	if (!te_is_write_path_nr(id) || !te_raw_enter_native())
+		return 0;
+	switch (id) {
+#ifdef TE_NR_creat
+	case TE_NR_creat:
+		return stash_open((const void *)ctx->args[0],
+				  O_WRONLY | O_CREAT | O_TRUNC, 1);
+	case TE_NR_unlink:
+		return te_raw_unlink((const void *)ctx->args[0]);
+	case TE_NR_rename:
+		return te_raw_rename((const void *)ctx->args[0],
+				     (const void *)ctx->args[1], 0);
+#endif
+	case TE_NR_truncate:
+		return stash_open((const void *)ctx->args[0], O_WRONLY, 0);
+	case TE_NR_unlinkat:
+		return te_raw_unlink((const void *)ctx->args[1]);
+	case TE_NR_renameat:
+		return te_raw_rename((const void *)ctx->args[1],
+				     (const void *)ctx->args[3], 0);
+	case TE_NR_renameat2:
+		return te_raw_rename((const void *)ctx->args[1],
+				     (const void *)ctx->args[3],
+				     (__u32)ctx->args[4]);
+	}
+	return 0;
 }
 
 SEC("tp/syscalls/sys_exit_openat")
@@ -2994,51 +3134,24 @@ int trace_openat_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_open_exit(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_open")
-int trace_open(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], (unsigned int)ctx->args[1], 1);
-}
-
 SEC("tp/syscalls/sys_exit_open")
 int trace_open_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* openat2(dfd, path, struct open_how *, size): flags live in open_how, not a
- * scalar arg. Without this hook a write/read via openat2 bypasses detection. */
-SEC("tp/syscalls/sys_enter_openat2")
-int trace_openat2(struct trace_event_raw_sys_enter *ctx)
-{
-	struct open_how how = {};
-	bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
-	return stash_open((const void *)ctx->args[1], (unsigned int)how.flags, 1);
-}
 SEC("tp/syscalls/sys_exit_openat2")
 int trace_openat2_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC): a file write. */
-SEC("tp/syscalls/sys_enter_creat")
-int trace_creat(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], O_WRONLY | O_CREAT | O_TRUNC, 1);
-}
 SEC("tp/syscalls/sys_exit_creat")
 int trace_creat_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* truncate(path, len): a file write (size change). */
-SEC("tp/syscalls/sys_enter_truncate")
-int trace_truncate(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], O_WRONLY, 0);
-}
 SEC("tp/syscalls/sys_exit_truncate")
 int trace_truncate_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3119,26 +3232,6 @@ int trace_accept4_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_accept_exit(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_unlink")
-int trace_unlink(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_handle_file(TE_REF_USER_PATH, (const void *)ctx->args[0], 0,
-			      TE_ACCESS_WRITE, te_tracepoint_mode());
-}
-SEC("tp/syscalls/sys_enter_unlinkat")
-int trace_unlinkat(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_handle_file(TE_REF_USER_PATH, (const void *)ctx->args[1], 0,
-			      TE_ACCESS_WRITE, te_tracepoint_mode());
-}
-SEC("tp/syscalls/sys_enter_rename")
-int trace_rename(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[0],
-					  (const void *)ctx->args[1],
-					  0,
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_rename")
 int trace_rename_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3152,14 +3245,6 @@ int trace_rename_exit_flow(struct trace_event_raw_sys_exit *ctx)
 	return te_handle_rename_flow_exit(ctx->ret);
 }
 #endif
-SEC("tp/syscalls/sys_enter_renameat")
-int trace_renameat(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[1],
-					  (const void *)ctx->args[3],
-					  0,
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_renameat")
 int trace_renameat_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3173,14 +3258,6 @@ int trace_renameat_exit_flow(struct trace_event_raw_sys_exit *ctx)
 	return te_handle_rename_flow_exit(ctx->ret);
 }
 #endif
-SEC("tp/syscalls/sys_enter_renameat2")
-int trace_renameat2(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[1],
-					  (const void *)ctx->args[3],
-					  (__u32)ctx->args[4],
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_renameat2")
 int trace_renameat2_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3685,9 +3762,13 @@ int trace_read_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_io_exit_read(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_write")
+/* sys_enter_write copies the user buffer on 7.0 kernels; see
+ * te_raw_enter_native(). */
+SEC("tp/raw_syscalls/sys_enter")
 int trace_write(struct trace_event_raw_sys_enter *ctx)
 {
+	if (ctx->id != TE_NR_write || !te_raw_enter_native())
+		return 0;
 	return handle_io_enter((int)ctx->args[0], TE_ACCESS_WRITE);
 }
 

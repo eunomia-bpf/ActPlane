@@ -717,9 +717,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::Core,
     },
     TracepointSpec {
-        name: "trace_openat",
-        category: "syscalls",
-        event: "sys_enter_openat",
+        name: "trace_raw_open_enter",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
@@ -729,21 +729,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
-        name: "trace_open",
-        category: "syscalls",
-        event: "sys_enter_open",
-        need: TracepointNeed::FileOpen,
-    },
-    TracepointSpec {
         name: "trace_open_exit",
         category: "syscalls",
         event: "sys_exit_open",
-        need: TracepointNeed::FileOpen,
-    },
-    TracepointSpec {
-        name: "trace_openat2",
-        category: "syscalls",
-        event: "sys_enter_openat2",
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
@@ -753,21 +741,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
-        name: "trace_creat",
-        category: "syscalls",
-        event: "sys_enter_creat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
         name: "trace_creat_exit",
         category: "syscalls",
         event: "sys_exit_creat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_truncate",
-        category: "syscalls",
-        event: "sys_enter_truncate",
         need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
@@ -849,21 +825,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileIpcAdvanced,
     },
     TracepointSpec {
-        name: "trace_unlink",
-        category: "syscalls",
-        event: "sys_enter_unlink",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_unlinkat",
-        category: "syscalls",
-        event: "sys_enter_unlinkat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_rename",
-        category: "syscalls",
-        event: "sys_enter_rename",
+        name: "trace_raw_write_path_enter",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
@@ -879,12 +843,6 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::RenameFlowExit,
     },
     TracepointSpec {
-        name: "trace_renameat",
-        category: "syscalls",
-        event: "sys_enter_renameat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
         name: "trace_renameat_exit",
         category: "syscalls",
         event: "sys_exit_renameat",
@@ -895,12 +853,6 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         category: "syscalls",
         event: "sys_exit_renameat",
         need: TracepointNeed::RenameFlowExit,
-    },
-    TracepointSpec {
-        name: "trace_renameat2",
-        category: "syscalls",
-        event: "sys_enter_renameat2",
-        need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
         name: "trace_renameat2_exit",
@@ -940,8 +892,8 @@ const TRACEPOINTS: &[TracepointSpec] = &[
     },
     TracepointSpec {
         name: "trace_write",
-        category: "syscalls",
-        event: "sys_enter_write",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FdFlow,
     },
     TracepointSpec {
@@ -3059,7 +3011,7 @@ mod tests {
         assert!(tracepoint_needed(spec("handle_exec_args"), empty, false));
         assert!(tracepoint_needed(spec("handle_exit"), empty, false));
         assert!(tracepoint_needed(spec("cap_drain_tick"), empty, false));
-        assert!(!tracepoint_needed(spec("trace_openat"), empty, false));
+        assert!(!tracepoint_needed(spec("trace_raw_open_enter"), empty, false));
         assert!(!tracepoint_needed(spec("trace_mmap"), empty, false));
         assert!(!tracepoint_needed(spec("trace_recvmsg"), empty, false));
 
@@ -3068,9 +3020,9 @@ mod tests {
             file_write: false,
             advanced_tracepoints: false,
         };
-        assert!(tracepoint_needed(spec("trace_openat"), file, false));
+        assert!(tracepoint_needed(spec("trace_raw_open_enter"), file, false));
         assert!(tracepoint_needed(spec("trace_read_exit"), file, false));
-        assert!(tracepoint_needed(spec("trace_unlink"), file, false));
+        assert!(tracepoint_needed(spec("trace_raw_write_path_enter"), file, false));
         assert!(tracepoint_needed(
             spec("trace_rename_exit_flow"),
             file,
