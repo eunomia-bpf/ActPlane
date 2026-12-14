@@ -31,6 +31,7 @@ fn main() {
             "taint_engine.bpf.h",
             "capability.bpf.h",
             "channel.bpf.h",
+            "pidns.bpf.h",
             "Makefile",
         ] {
             println!("cargo:rerun-if-changed={}", manifest.join(f).display());

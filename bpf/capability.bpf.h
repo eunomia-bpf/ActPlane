@@ -486,7 +486,7 @@ static long cap_request_cb(struct bpf_dynptr *dynptr, void *data)
 static __always_inline void cap_drain_current(void)
 {
 	struct cap_drain_ctx ctx = {
-		.current_pid = bpf_get_current_pid_tgid() >> 32,
+		.current_pid = te_cur_tgid(),
 	};
 	bpf_user_ringbuf_drain(&cap_req, cap_request_cb, &ctx, 0);
 	cap_count(CAP_STAT_DRAIN);
