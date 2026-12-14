@@ -3011,7 +3011,11 @@ mod tests {
         assert!(tracepoint_needed(spec("handle_exec_args"), empty, false));
         assert!(tracepoint_needed(spec("handle_exit"), empty, false));
         assert!(tracepoint_needed(spec("cap_drain_tick"), empty, false));
-        assert!(!tracepoint_needed(spec("trace_raw_open_enter"), empty, false));
+        assert!(!tracepoint_needed(
+            spec("trace_raw_open_enter"),
+            empty,
+            false
+        ));
         assert!(!tracepoint_needed(spec("trace_mmap"), empty, false));
         assert!(!tracepoint_needed(spec("trace_recvmsg"), empty, false));
 
@@ -3022,7 +3026,11 @@ mod tests {
         };
         assert!(tracepoint_needed(spec("trace_raw_open_enter"), file, false));
         assert!(tracepoint_needed(spec("trace_read_exit"), file, false));
-        assert!(tracepoint_needed(spec("trace_raw_write_path_enter"), file, false));
+        assert!(tracepoint_needed(
+            spec("trace_raw_write_path_enter"),
+            file,
+            false
+        ));
         assert!(tracepoint_needed(
             spec("trace_rename_exit_flow"),
             file,
