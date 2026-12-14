@@ -14,6 +14,9 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -161,6 +164,9 @@ static unsigned int config_features(const struct taint_config *cfg)
 			features |= TE_POLICY_CONNECT;
 		if (cfg->updates[i].op == TOP_RECV)
 			features |= TE_POLICY_RECV;
+		if (cfg->updates[i].op == TOP_EXEC &&
+		    (cfg->updates[i].match & TAINT_MATCH_EXE_FILE))
+			features |= TE_POLICY_EXEC_GATE;
 	}
 	for (unsigned int i = 0; i < cfg->n_rules && i < MAX_TAINT_RULES; i++) {
 		if (cfg->rules[i].effect == TEFFECT_BLOCK) {
@@ -229,7 +235,8 @@ static unsigned int all_hook_features(void)
 	       TE_POLICY_FILE_FLOW |
 	       TE_POLICY_BLOCK_EXEC |
 	       TE_POLICY_BLOCK_FILE |
-	       TE_POLICY_BLOCK_CONNECT;
+	       TE_POLICY_BLOCK_CONNECT |
+	       TE_POLICY_EXEC_GATE;
 }
 
 static bool name_in(const char *name, const char *const *items, size_t n)
@@ -409,6 +416,45 @@ static int validate_config(const struct taint_config *cfg)
 				i);
 			return -1;
 		}
+	}
+	return 0;
+}
+
+/* Bind each absolute endorse/declassify gate to the file it names. The
+ * kernel compares the (s_dev, i_ino) of the files exec opens, so st_dev is
+ * re-encoded as the kernel's MKDEV(major, minor) = major << 20 | minor. A
+ * gate on a file system whose stat() reports another device or inode than
+ * exec sees (overlayfs, btrfs or bcachefs subvolumes) is refused. */
+static int resolve_exec_gates(struct taint_config *cfg)
+{
+	for (unsigned int i = 0; i < cfg->n_updates && i < MAX_TAINT_UPDATES; i++) {
+		struct taint_update *u = &cfg->updates[i];
+		char path[TAINT_PAT_LEN + 1];
+		struct statfs sfs;
+		struct stat st;
+
+		if (u->op != TOP_EXEC || !(u->match & TAINT_MATCH_EXE_FILE) ||
+		    u->target[0] != '/')
+			continue;
+		memcpy(path, u->target, TAINT_PAT_LEN);
+		path[TAINT_PAT_LEN] = '\0';
+		if (stat(path, &st) || statfs(path, &sfs)) {
+			fprintf(stderr, "endorse/declassify gate %s: %s\n", path,
+				strerror(errno));
+			return -1;
+		}
+		if (!S_ISREG(st.st_mode) ||
+		    (unsigned int)sfs.f_type == 0x794c7630 /* overlayfs */ ||
+		    (unsigned int)sfs.f_type == 0x9123683e /* btrfs */ ||
+		    (unsigned int)sfs.f_type == 0xca451a4e /* bcachefs */ ||
+		    major(st.st_dev) >= (1U << 12) || minor(st.st_dev) >= (1U << 20)) {
+			fprintf(stderr,
+				"endorse/declassify gate %s: cannot bind it to one file (not a regular file, or its file system reports a device or inode exec does not see)\n",
+				path);
+			return -1;
+		}
+		u->exe_dev = (major(st.st_dev) << 20) | minor(st.st_dev);
+		u->exe_ino = st.st_ino;
 	}
 	return 0;
 }
@@ -609,7 +655,7 @@ int main(int argc, char **argv)
 	}
 	if (load_config(env.config, &cfg))
 		return 1;
-	if (validate_config(&cfg))
+	if (validate_config(&cfg) || resolve_exec_gates(&cfg))
 		return 1;
 	enforce = bpf_lsm_active();
 
@@ -645,8 +691,13 @@ int main(int argc, char **argv)
 	}
 	configure_tracepoint_autoload(skel, features, file_write, advanced_hooks);
 	configure_exec_tail_programs(skel);
-	if (!enforce || !block_exec)
+	/* Gates need the files exec opens: from the bprm LSM program when BPF
+	 * LSM is active, else from the fentry program. */
+	bool exec_gate = features & TE_POLICY_EXEC_GATE;
+	if (!enforce || !(block_exec || exec_gate))
 		bpf_program__set_autoload(skel->progs.enforce_bprm_check_security, false);
+	if (enforce || !exec_gate)
+		bpf_program__set_autoload(skel->progs.record_bprm_check, false);
 	if (!enforce || !block_file) {
 		bpf_program__set_autoload(skel->progs.enforce_file_permission, false);
 		bpf_program__set_autoload(skel->progs.enforce_mmap_file, false);

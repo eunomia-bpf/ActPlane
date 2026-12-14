@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, ProgramArray, RingBuf};
 use aya::programs::links::FdLink;
-use aya::programs::{Lsm, ProgramFd, TracePoint};
+use aya::programs::{FEntry, Lsm, ProgramFd, TracePoint};
 use aya::{Btf, Ebpf, EbpfLoader};
 
 pub mod capability;
@@ -87,6 +87,7 @@ const LEGACY_MAX_RULES: usize = 32;
 const MAX_TAINT_LABELS: usize = 64;
 const M_SUFFIX: u8 = 2;
 const M_CONTAINS: u8 = 4;
+const M_EXE_FILE: u8 = 0x80; // TAINT_MATCH_EXE_FILE flag
 const OP_EXEC: u8 = 0;
 const OP_OPEN: u8 = 1;
 const OP_WRITE: u8 = 2;
@@ -104,6 +105,7 @@ const FEAT_FILE_FLOW: u32 = 1 << 6;
 const FEAT_BLOCK_EXEC: u32 = 1 << 7;
 const FEAT_BLOCK_FILE: u32 = 1 << 8;
 const FEAT_BLOCK_CONNECT: u32 = 1 << 9;
+const FEAT_EXEC_GATE: u32 = 1 << 10;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PinnedEnginePaths {
     root: PathBuf,
@@ -153,6 +155,8 @@ struct CUpdate {
     ipv4_mask: u32,
     gate_exit_code: i32,
     domain_id: u32,
+    exe_ino: u64,
+    exe_dev: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1174,7 +1178,8 @@ const ALL_HOOK_FEATURES: u32 = FEAT_CONNECT
     | FEAT_FILE_FLOW
     | FEAT_BLOCK_EXEC
     | FEAT_BLOCK_FILE
-    | FEAT_BLOCK_CONNECT;
+    | FEAT_BLOCK_CONNECT
+    | FEAT_EXEC_GATE;
 #[cfg(test)]
 const ALL_POLICY_FEATURES: u32 =
     FEAT_PATH_CONTAINS | FEAT_PATH_SUFFIX | FEAT_OPEN_RULES | FEAT_WRITE_RULES | ALL_HOOK_FEATURES;
@@ -1412,6 +1417,50 @@ fn validate_config(cfg: &CConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Bind each absolute endorse/declassify gate to the file it names. The kernel
+/// compares the (s_dev, i_ino) of the files exec opens, so `st_dev` is
+/// re-encoded as the kernel's `MKDEV(major, minor) = major << 20 | minor`. A
+/// gate on a file system whose stat() reports another device or inode than
+/// exec sees (overlayfs, btrfs or bcachefs subvolumes) is refused.
+fn resolve_exec_gates(cfg: &mut CConfig) -> io::Result<()> {
+    let n = (cfg.n_updates as usize).min(MAX_UPDATES);
+    for (i, u) in cfg.updates[..n].iter_mut().enumerate() {
+        if u.op != OP_EXEC || u.m & M_EXE_FILE == 0 || u.target[0] != b'/' {
+            continue;
+        }
+        let path = cstr(&u.target);
+        let (dev, ino) = exec_gate_identity(&path).map_err(|e| {
+            err(format!(
+                "config update[{i}]: endorse/declassify gate {path}: {e}"
+            ))
+        })?;
+        u.exe_dev = dev;
+        u.exe_ino = ino;
+    }
+    Ok(())
+}
+
+fn exec_gate_identity(path: &str) -> Result<(u32, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let cpath = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let fs_type = sfs.f_type as u32;
+    let (major, minor) = (libc::major(meta.dev()), libc::minor(meta.dev()));
+    if !meta.is_file()
+        || matches!(fs_type, 0x794c_7630 | 0x9123_683e | 0xca45_1a4e)
+        || major >= 1 << 12
+        || minor >= 1 << 20
+    {
+        return Err("cannot bind it to one file (not a regular file, or its file system reports a device or inode exec does not see)".into());
+    }
+    Ok(((major << 20) | minor, meta.ino()))
+}
+
 fn validate_legacy_config(cfg: &CConfig) -> io::Result<()> {
     if cfg.n_updates as usize > LEGACY_MAX_UPDATES || cfg.n_rules as usize > LEGACY_MAX_RULES {
         return Err(err("Linux 5.10 supports at most 64 updates and 32 rules"));
@@ -1487,6 +1536,9 @@ fn config_features(cfg: &CConfig) -> u32 {
         }
         if u.op == OP_RECV {
             features |= FEAT_RECV;
+        }
+        if u.op == OP_EXEC && u.m & M_EXE_FILE != 0 {
+            features |= FEAT_EXEC_GATE;
         }
     }
     for r in cfg.rules.iter().take((cfg.n_rules as usize).min(MAX_RULES)) {
@@ -1575,6 +1627,9 @@ fn feature_gate_error(context: &str, needed: u32, supported: u32, missing: u32) 
     }
     if missing & FEAT_BLOCK_CONNECT != 0 {
         names.push("connect block hooks");
+    }
+    if missing & FEAT_EXEC_GATE != 0 {
+        names.push("endorse/declassify gate hooks");
     }
     let mut hints = Vec::new();
     hints.push(
@@ -1929,6 +1984,7 @@ impl Loader {
         let mut cfg: Box<CConfig> =
             Box::new(unsafe { std::ptr::read_unaligned(config_blob.as_ptr() as *const CConfig) });
         validate_config(&cfg)?;
+        resolve_exec_gates(&mut cfg)?;
         let mut groups = [0; 4];
         if legacy {
             if running_kernel_version().is_some_and(|version| version < (5, 10)) {
@@ -1999,6 +2055,7 @@ impl Loader {
         let has_block_exec = hook_budget.features & FEAT_BLOCK_EXEC != 0;
         let has_block_file = hook_budget.features & FEAT_BLOCK_FILE != 0;
         let has_block_connect = hook_budget.features & FEAT_BLOCK_CONNECT != 0;
+        let has_exec_gate = hook_budget.features & FEAT_EXEC_GATE != 0;
 
         load_exec_tail_programs(&mut bpf)?;
         let mut pending_links: Vec<(String, FdLink)> = Vec::new();
@@ -2037,7 +2094,7 @@ impl Loader {
             for (name, hook) in LSM_PROGS {
                 if !lsm_needed(
                     name,
-                    has_block_exec,
+                    has_block_exec || has_exec_gate,
                     has_block_file,
                     has_block_connect,
                     has_recv,
@@ -2060,6 +2117,27 @@ impl Loader {
                     let fd_link: FdLink = link.into();
                     pending_links.push((name.to_string(), fd_link));
                 }
+            }
+        }
+        // Gates need the files exec opens. With BPF LSM the bprm program
+        // above records them; otherwise an fentry program does.
+        if has_exec_gate && !enforce {
+            let name = "record_bprm_check";
+            let btf = Btf::from_sys_fs().map_err(|e| err(format!("btf: {e}")))?;
+            let p: &mut FEntry = bpf
+                .program_mut(name)
+                .ok_or_else(|| err(format!("program {name} missing")))?
+                .try_into()
+                .map_err(|e| err(format!("{name} not an fentry: {e}")))?;
+            p.load("security_bprm_check", &btf)
+                .map_err(|e| err(format!("{name}.load: {e}")))?;
+            let link_id = p.attach().map_err(|e| err(format!("{name}.attach: {e}")))?;
+            if pin_paths.is_some() {
+                let link = p
+                    .take_link(link_id)
+                    .map_err(|e| err(format!("{name}.take_link: {e}")))?;
+                let fd_link: FdLink = link.into();
+                pending_links.push((name.to_string(), fd_link));
             }
         }
 
@@ -2770,9 +2848,10 @@ impl ReloadHandle {
                 std::mem::size_of::<CConfig>()
             )));
         }
-        let cfg: Box<CConfig> =
+        let mut cfg: Box<CConfig> =
             Box::new(unsafe { std::ptr::read_unaligned(delta_blob.as_ptr() as *const CConfig) });
         validate_config(&cfg)?;
+        resolve_exec_gates(&mut cfg)?;
         validate_supported_features(&cfg, self.policy_features, "runtime policy delta")?;
 
         let _guard = self
@@ -2949,9 +3028,9 @@ mod tests {
         // CConfig mirrors bpf/taint.h exactly:
         // 8-byte header + 320 taint_update entries + 128 taint_rule entries.
         assert_eq!(std::mem::align_of::<CConfig>(), 8);
-        assert_eq!(std::mem::size_of::<CUpdate>(), 144);
+        assert_eq!(std::mem::size_of::<CUpdate>(), 160);
         assert_eq!(std::mem::size_of::<CRule>(), 224);
-        assert_eq!(std::mem::size_of::<CConfig>(), 74_760);
+        assert_eq!(std::mem::size_of::<CConfig>(), 79_880);
         assert_eq!(std::mem::align_of::<Event>(), 8);
         assert_eq!(std::mem::size_of::<Event>(), 384);
     }
@@ -3870,6 +3949,215 @@ os.execv({hit:?}, [{hit:?}])
             .expect("join ring thread")
             .expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// declassify label 1 by exec `gate` (a TAINT_MATCH_EXE_FILE gate), and
+    /// notify on exec of `apgatecheck` while label 1 is still set.
+    fn declassify_gate_then_notify_config_blob(gate: &str, label: u64) -> Vec<u8> {
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 1;
+        cfg.updates[0].op = OP_EXEC;
+        cfg.updates[0].m = M_EXE_FILE; // TAINT_MATCH_EXACT | TAINT_MATCH_EXE_FILE
+        cfg.updates[0].del = label;
+        set_cstr(&mut cfg.updates[0].target, gate);
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_EXEC;
+        cfg.rules[0].m = 0; // TAINT_MATCH_EXACT
+        cfg.rules[0].effect = EFFECT_NOTIFY;
+        cfg.rules[0].rule_id = 0;
+        cfg.rules[0].req = label;
+        set_cstr(&mut cfg.rules[0].target, "apgatecheck");
+        config_blob(&cfg)
+    }
+
+    /// Run the shell at `path` (as `arg0` if given), which then execs
+    /// `check`, and report whether the label survived to `check`.
+    fn exec_gate_label_survives(
+        rx: &std::sync::mpsc::Receiver<Violation>,
+        path: &std::path::Path,
+        arg0: Option<&str>,
+        check: &std::path::Path,
+    ) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        while rx.try_recv().is_ok() {}
+        let mut cmd = std::process::Command::new(path);
+        if let Some(arg0) = arg0 {
+            cmd.arg0(arg0);
+        }
+        let status = cmd
+            .arg("-c")
+            .arg(format!("exec {}", check.display()))
+            .status()
+            .expect("run gate candidate");
+        assert!(status.success());
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok()
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF and loads live eBPF programs"]
+    fn exec_gate_identity_rejects_symlink_and_copy_smoke() {
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-gate-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in ["gate", "link", "copy"] {
+            std::fs::create_dir_all(tmp.join(dir)).expect("create temp dir");
+        }
+        let gate = tmp.join("gate/approve");
+        std::fs::copy("/bin/sh", &gate).expect("copy gate");
+        let link = tmp.join("link/approve");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink impostor");
+        let copy = tmp.join("copy/approve");
+        std::fs::copy("/bin/sh", &copy).expect("copy impostor");
+        let check = tmp.join("apgatecheck");
+        std::fs::copy("/bin/true", &check).expect("copy check");
+
+        let policy = declassify_gate_then_notify_config_blob(gate.to_str().unwrap(), 1);
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .seed_label(std::process::id() as i32, 1)
+            .expect("seed current test domain");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !exec_gate_label_survives(&rx, &gate, None, &check),
+            "the gate file itself did not declassify"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &link, None, &check),
+            "a symlink named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &copy, None, &check),
+            "a copy named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(
+                &rx,
+                std::path::Path::new("/bin/sh"),
+                Some("approve"),
+                &check
+            ),
+            "argv[0] named like the gate declassified"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF and loads live eBPF programs"]
+    fn exec_gate_by_name_matches_the_executed_file_smoke() {
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-gate-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin")).expect("create temp dir");
+        let link = tmp.join("approve");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink impostor");
+        let named = tmp.join("bin/approve");
+        std::fs::copy("/bin/sh", &named).expect("copy named gate");
+        let check = tmp.join("apgatecheck");
+        std::fs::copy("/bin/true", &check).expect("copy check");
+
+        // `**/approve`: name-based, so the name of the opened file counts.
+        let policy = declassify_gate_then_notify_config_blob("approve", 1);
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .seed_label(std::process::id() as i32, 1)
+            .expect("seed current test domain");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !exec_gate_label_survives(&rx, &named, None, &check),
+            "a file named like the gate did not declassify"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &link, None, &check),
+            "a symlink named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(
+                &rx,
+                std::path::Path::new("/bin/sh"),
+                Some("approve"),
+                &check
+            ),
+            "argv[0] named like the gate declassified"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exec_gate_identity_uses_kernel_dev_encoding() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = std::env::current_exe().expect("test binary path");
+        let meta = std::fs::metadata(&path).expect("stat test binary");
+        match exec_gate_identity(path.to_str().unwrap()) {
+            Ok((dev, ino)) => {
+                assert_eq!(ino, meta.ino());
+                assert_eq!(dev >> 20, libc::major(meta.dev()));
+                assert_eq!(dev & 0xf_ffff, libc::minor(meta.dev()));
+            }
+            // overlayfs or a btrfs/bcachefs subvolume: refused, never guessed.
+            Err(e) => assert!(e.contains("cannot bind"), "unexpected error: {e}"),
+        }
+        assert!(
+            exec_gate_identity("/proc").is_err(),
+            "a directory is not a gate"
+        );
+        assert!(exec_gate_identity("/nonexistent/actplane-gate").is_err());
+    }
+
+    #[test]
+    fn exec_gates_are_resolved_at_load_and_need_their_hook() {
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 2;
+        cfg.updates[0].op = OP_EXEC;
+        cfg.updates[0].m = M_EXE_FILE;
+        set_cstr(&mut cfg.updates[0].target, "/nonexistent/actplane-gate");
+        cfg.updates[1].op = OP_EXEC;
+        cfg.updates[1].m = M_EXE_FILE;
+        set_cstr(&mut cfg.updates[1].target, "approve");
+        assert_eq!(config_features(&cfg) & FEAT_EXEC_GATE, FEAT_EXEC_GATE);
+        let e = resolve_exec_gates(&mut cfg).expect_err("unresolvable gate");
+        assert!(e.to_string().contains("/nonexistent/actplane-gate"), "{e}");
+        // A name-based gate needs no resolution.
+        cfg.n_updates = 1;
+        cfg.updates[0] = cfg.updates[1];
+        resolve_exec_gates(&mut cfg).expect("name-based gate");
+        assert_eq!((cfg.updates[0].exe_dev, cfg.updates[0].exe_ino), (0, 0));
+        assert!(validate_supported_features(&cfg, 0, "delta")
+            .unwrap_err()
+            .to_string()
+            .contains("endorse/declassify gate hooks"));
     }
 
     #[test]
