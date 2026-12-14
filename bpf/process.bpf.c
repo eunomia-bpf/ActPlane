@@ -602,8 +602,7 @@ static __noinline void te_store_fd(pid_t pid, int fd, const char *path,
 	__builtin_memset(scratch, 0, sizeof(*scratch));
 	te_fd_key(pid, fd, &scratch->key);
 	scratch->ref.fid = *fid;
-	for (int i = 0; i < MAX_FILENAME_LEN; i++)
-		scratch->ref.path[i] = path[i];
+	__builtin_memcpy(scratch->ref.path, path, MAX_FILENAME_LEN);
 	scratch->ref.path[MAX_FILENAME_LEN - 1] = '\0';
 	bpf_map_delete_elem(&ts_sockfd, &scratch->key);
 	bpf_map_update_elem(&ts_fd, &scratch->key, &scratch->ref, BPF_ANY);
@@ -997,8 +996,7 @@ static __always_inline void copy_violation_provenance(struct event *v,
 	v->prov_pid = p->pid;
 	v->prov_op = p->op;
 	v->prov_ip = p->ip;
-	for (int j = 0; j < MAX_FILENAME_LEN; j++)
-		v->prov_target[j] = p->target[j];
+	__builtin_memcpy(v->prov_target, p->target, MAX_FILENAME_LEN);
 	v->prov_target[MAX_FILENAME_LEN - 1] = '\0';
 }
 
@@ -1367,54 +1365,79 @@ static __always_inline void exec_pipe_collect_updates(__u32 prefix)
 	}
 }
 
-static __always_inline void exec_pipe_apply_updates(void)
+/* Per-domain body of the exec update application. This runs as a bpf_loop
+ * callback so the verifier checks one copy of the body instead of simulating
+ * CAP_DOMAIN_DEPTH iterations whose branches all read map values it cannot
+ * resolve (s->add[i], s->gates[i], ...) and each of which nests an
+ * unknown-count provenance loop. That simulation is what drove
+ * exec_tp_update_prefix past BPF_COMPLEXITY_LIMIT_INSNS. */
+static int exec_pipe_apply_domain_cb(__u32 i, void *vc)
 {
 	struct exec_pipe_state *s = exec_pipe_buf();
 	struct exec_scratch *scratch = exec_scratch_buf();
+	__u32 domain_id;
+	struct proc_state *p;
+	struct proc_state ns = {};
+	struct pid_domain_id key = {};
 
+	__u32 idx = i & (CAP_DOMAIN_DEPTH - 1);
+
+	(void)vc;
 	if (!s || !scratch)
-		return;
-	for (int i = 0; i < CAP_DOMAIN_DEPTH; i++) {
-		if (i >= s->n_domains)
-			break;
-		__u32 domain_id = s->domain_ids[i];
-		if (!te_pid_active(s->pid) || !cap_domain_matches_pid(s->pid, domain_id))
-			continue;
+		return 1;
+	/* Index through a masked copy of the callback counter: bpf_loop hands the
+	 * body an unbounded scalar, and comparing the raw argument against the
+	 * constant bound does not survive, because clang re-derives the index
+	 * from the original argument for the address arithmetic and the verifier
+	 * then sees a full [0, 0xffffffff] scalar at the load. The mask bounds
+	 * the value the verifier tracks, so s->domain_ids[idx] and the parallel
+	 * arrays below stay inside the map even if the compiler rematerialises. */
+	if (idx >= s->n_domains)
+		return 1;
+	domain_id = s->domain_ids[idx];
+	if (!te_pid_active(s->pid) || !cap_domain_matches_pid(s->pid, domain_id))
+		return 0;
 
-		struct proc_state *p = te_get_domain(s->pid, domain_id);
-		struct proc_state ns = {};
-		if (p)
-			ns = *p;
-		ns.labels = (ns.labels | s->add[i]) & ~s->del[i];
-		ns.lin_gates |= s->gates[i];
-		te_store_proc_domain(s->pid, domain_id, &ns);
+	p = te_get_domain(s->pid, domain_id);
+	if (p)
+		ns = *p;
+	ns.labels = (ns.labels | s->add[idx]) & ~s->del[idx];
+	ns.lin_gates |= s->gates[idx];
+	te_store_proc_domain(s->pid, domain_id, &ns);
 #ifndef ACTPLANE_LEGACY_KERNEL
-		if (s->add[i])
-			te_record_proc_prov_mask(s->pid, domain_id, s->add[i],
-						 TOP_EXEC, scratch->match, 0);
+	if (s->add[idx])
+		te_record_proc_prov_mask(s->pid, domain_id, s->add[idx],
+					 TOP_EXEC, scratch->match, 0);
 #endif
-		if (s->gates[i] || s->exit_gates[i] || s->invals[i]) {
-			pid_t r = te_root(s->pid);
-			__u32 ep = te_tick(r, domain_id);
-			if (s->gates[i] || s->invals[i])
-				te_stamp(r, domain_id, ep, s->gates[i], s->invals[i]);
-			struct pid_domain_id key = {};
-			te_pid_domain_key(s->pid, domain_id, &key);
-			if (s->exit_gates[i]) {
-				struct te_exit_gate_pending pending = {
-					.gates = s->exit_gates[i],
-					.epoch = ep,
-				};
-				bpf_map_update_elem(&ts_exit_gates, &key, &pending, BPF_ANY);
-			} else {
-				bpf_map_delete_elem(&ts_exit_gates, &key);
-			}
+	if (s->gates[idx] || s->exit_gates[idx] || s->invals[idx]) {
+		pid_t r = te_root(s->pid);
+		__u32 ep = te_tick(r, domain_id);
+		if (s->gates[idx] || s->invals[idx])
+			te_stamp(r, domain_id, ep, s->gates[idx], s->invals[idx]);
+		te_pid_domain_key(s->pid, domain_id, &key);
+		if (s->exit_gates[idx]) {
+			struct te_exit_gate_pending pending = {
+				.gates = s->exit_gates[idx],
+				.epoch = ep,
+			};
+			bpf_map_update_elem(&ts_exit_gates, &key, &pending, BPF_ANY);
 		} else {
-			struct pid_domain_id key = {};
-			te_pid_domain_key(s->pid, domain_id, &key);
 			bpf_map_delete_elem(&ts_exit_gates, &key);
 		}
+	} else {
+		te_pid_domain_key(s->pid, domain_id, &key);
+		bpf_map_delete_elem(&ts_exit_gates, &key);
 	}
+	return 0;
+}
+
+static __always_inline void exec_pipe_apply_updates(void)
+{
+	struct exec_pipe_state *s = exec_pipe_buf();
+
+	if (!s)
+		return;
+	bpf_loop(CAP_DOMAIN_DEPTH, exec_pipe_apply_domain_cb, 0, 0);
 }
 
 static __always_inline void exec_pipe_merge_rule(struct exec_pipe_state *s,
@@ -2959,10 +2982,150 @@ static __always_inline int handle_accept_exit(long ret)
 	return 0;
 }
 
-SEC("tp/syscalls/sys_enter_openat")
-int trace_openat(struct trace_event_raw_sys_enter *ctx)
+/* Enter hooks for syscalls whose sys_enter_<name> event copies user memory.
+ *
+ * On 7.0 kernels, perf_syscall_enter() copies the user path or buffer of
+ * these events (write, pwrite64, and the path-taking syscalls) before it runs
+ * the attached BPF programs, and on the CI runners those programs then run
+ * only on CPU 0: tasks on other CPUs lost every openat and write. Linux
+ * 57918341dd19 ("bpf: Add sleepable support for classic tracepoint programs")
+ * moved the BPF call ahead of the copy. raw_syscalls/sys_enter has no
+ * user-memory field, so these hooks dispatch from it by syscall number on
+ * every kernel. The matching sys_exit_<name> programs are unchanged. */
+#if defined(__TARGET_ARCH_x86)
+#define TE_NR_write 1
+#define TE_NR_open 2
+#define TE_NR_truncate 76
+#define TE_NR_rename 82
+#define TE_NR_creat 85
+#define TE_NR_unlink 87
+#define TE_NR_openat 257
+#define TE_NR_unlinkat 263
+#define TE_NR_renameat 264
+#define TE_NR_renameat2 316
+#define TE_NR_openat2 437
+#else
+/* asm-generic numbers (arm64, riscv, loongarch), which have no open, creat,
+ * unlink or rename. 38 is renameat where the architecture has it and unused
+ * elsewhere. */
+#define TE_NR_write 64
+#define TE_NR_truncate 45
+#define TE_NR_unlinkat 35
+#define TE_NR_renameat 38
+#define TE_NR_openat 56
+#define TE_NR_renameat2 276
+#define TE_NR_openat2 437
+#endif
+
+/* raw_syscalls/sys_enter also fires for 32-bit compat syscalls, whose numbers
+ * differ; the per-syscall events never did. */
+static __always_inline bool te_raw_enter_native(void)
 {
-	return stash_open((const void *)ctx->args[1], (unsigned int)ctx->args[2], 1);
+#if defined(__TARGET_ARCH_x86)
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+
+	if (bpf_core_field_exists(task->thread_info.status) &&
+	    (BPF_CORE_READ(task, thread_info.status) & 0x0002 /* TS_COMPAT */))
+		return false;
+#endif
+	return true;
+}
+
+SEC("tp/raw_syscalls/sys_enter")
+int trace_raw_open_enter(struct trace_event_raw_sys_enter *ctx)
+{
+	long id = ctx->id;
+	const void *path;
+	unsigned int flags;
+
+	if (id == TE_NR_openat) {
+		path = (const void *)ctx->args[1];
+		flags = (unsigned int)ctx->args[2];
+#ifdef TE_NR_open
+	} else if (id == TE_NR_open) {
+		path = (const void *)ctx->args[0];
+		flags = (unsigned int)ctx->args[1];
+#endif
+	} else if (id == TE_NR_openat2) {
+		/* openat2(dfd, path, struct open_how *, size): flags live in
+		 * open_how, not a scalar arg. */
+		struct open_how how = {};
+
+		bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
+		path = (const void *)ctx->args[1];
+		flags = (unsigned int)how.flags;
+	} else {
+		return 0;
+	}
+	if (!te_raw_enter_native())
+		return 0;
+	return stash_open(path, flags, 1);
+}
+
+static __always_inline bool te_is_write_path_nr(long id)
+{
+	switch (id) {
+#ifdef TE_NR_creat
+	case TE_NR_creat:
+	case TE_NR_unlink:
+	case TE_NR_rename:
+#endif
+	case TE_NR_truncate:
+	case TE_NR_unlinkat:
+	case TE_NR_renameat:
+	case TE_NR_renameat2:
+		return true;
+	}
+	return false;
+}
+
+/* Own frames, so the dispatcher below does not add their stacks together. */
+static __noinline int te_raw_unlink(const void *path)
+{
+	return te_handle_file(TE_REF_USER_PATH, path, 0, TE_ACCESS_WRITE,
+			      te_tracepoint_mode());
+}
+
+static __noinline int te_raw_rename(const void *old_path,
+				    const void *new_path, __u32 flags)
+{
+	return te_stash_rename_user_paths(old_path, new_path, flags,
+					  te_tracepoint_mode());
+}
+
+/* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC) and
+ * truncate(path, len) are file writes; unlink and rename write their paths. */
+SEC("tp/raw_syscalls/sys_enter")
+int trace_raw_write_path_enter(struct trace_event_raw_sys_enter *ctx)
+{
+	long id = ctx->id;
+
+	if (!te_is_write_path_nr(id) || !te_raw_enter_native())
+		return 0;
+	switch (id) {
+#ifdef TE_NR_creat
+	case TE_NR_creat:
+		return stash_open((const void *)ctx->args[0],
+				  O_WRONLY | O_CREAT | O_TRUNC, 1);
+	case TE_NR_unlink:
+		return te_raw_unlink((const void *)ctx->args[0]);
+	case TE_NR_rename:
+		return te_raw_rename((const void *)ctx->args[0],
+				     (const void *)ctx->args[1], 0);
+#endif
+	case TE_NR_truncate:
+		return stash_open((const void *)ctx->args[0], O_WRONLY, 0);
+	case TE_NR_unlinkat:
+		return te_raw_unlink((const void *)ctx->args[1]);
+	case TE_NR_renameat:
+		return te_raw_rename((const void *)ctx->args[1],
+				     (const void *)ctx->args[3], 0);
+	case TE_NR_renameat2:
+		return te_raw_rename((const void *)ctx->args[1],
+				     (const void *)ctx->args[3],
+				     (__u32)ctx->args[4]);
+	}
+	return 0;
 }
 
 SEC("tp/syscalls/sys_exit_openat")
@@ -2971,51 +3134,24 @@ int trace_openat_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_open_exit(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_open")
-int trace_open(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], (unsigned int)ctx->args[1], 1);
-}
-
 SEC("tp/syscalls/sys_exit_open")
 int trace_open_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* openat2(dfd, path, struct open_how *, size): flags live in open_how, not a
- * scalar arg. Without this hook a write/read via openat2 bypasses detection. */
-SEC("tp/syscalls/sys_enter_openat2")
-int trace_openat2(struct trace_event_raw_sys_enter *ctx)
-{
-	struct open_how how = {};
-	bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
-	return stash_open((const void *)ctx->args[1], (unsigned int)how.flags, 1);
-}
 SEC("tp/syscalls/sys_exit_openat2")
 int trace_openat2_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC): a file write. */
-SEC("tp/syscalls/sys_enter_creat")
-int trace_creat(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], O_WRONLY | O_CREAT | O_TRUNC, 1);
-}
 SEC("tp/syscalls/sys_exit_creat")
 int trace_creat_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return handle_open_exit(ctx->ret);
 }
 
-/* truncate(path, len): a file write (size change). */
-SEC("tp/syscalls/sys_enter_truncate")
-int trace_truncate(struct trace_event_raw_sys_enter *ctx)
-{
-	return stash_open((const void *)ctx->args[0], O_WRONLY, 0);
-}
 SEC("tp/syscalls/sys_exit_truncate")
 int trace_truncate_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3096,26 +3232,6 @@ int trace_accept4_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_accept_exit(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_unlink")
-int trace_unlink(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_handle_file(TE_REF_USER_PATH, (const void *)ctx->args[0], 0,
-			      TE_ACCESS_WRITE, te_tracepoint_mode());
-}
-SEC("tp/syscalls/sys_enter_unlinkat")
-int trace_unlinkat(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_handle_file(TE_REF_USER_PATH, (const void *)ctx->args[1], 0,
-			      TE_ACCESS_WRITE, te_tracepoint_mode());
-}
-SEC("tp/syscalls/sys_enter_rename")
-int trace_rename(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[0],
-					  (const void *)ctx->args[1],
-					  0,
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_rename")
 int trace_rename_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3129,14 +3245,6 @@ int trace_rename_exit_flow(struct trace_event_raw_sys_exit *ctx)
 	return te_handle_rename_flow_exit(ctx->ret);
 }
 #endif
-SEC("tp/syscalls/sys_enter_renameat")
-int trace_renameat(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[1],
-					  (const void *)ctx->args[3],
-					  0,
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_renameat")
 int trace_renameat_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3150,14 +3258,6 @@ int trace_renameat_exit_flow(struct trace_event_raw_sys_exit *ctx)
 	return te_handle_rename_flow_exit(ctx->ret);
 }
 #endif
-SEC("tp/syscalls/sys_enter_renameat2")
-int trace_renameat2(struct trace_event_raw_sys_enter *ctx)
-{
-	return te_stash_rename_user_paths((const void *)ctx->args[1],
-					  (const void *)ctx->args[3],
-					  (__u32)ctx->args[4],
-					  te_tracepoint_mode());
-}
 SEC("tp/syscalls/sys_exit_renameat2")
 int trace_renameat2_exit(struct trace_event_raw_sys_exit *ctx)
 {
@@ -3662,9 +3762,13 @@ int trace_read_exit(struct trace_event_raw_sys_exit *ctx)
 	return handle_io_exit_read(ctx->ret);
 }
 
-SEC("tp/syscalls/sys_enter_write")
+/* sys_enter_write copies the user buffer on 7.0 kernels; see
+ * te_raw_enter_native(). */
+SEC("tp/raw_syscalls/sys_enter")
 int trace_write(struct trace_event_raw_sys_enter *ctx)
 {
+	if (ctx->id != TE_NR_write || !te_raw_enter_native())
+		return 0;
 	return handle_io_enter((int)ctx->args[0], TE_ACCESS_WRITE);
 }
 
