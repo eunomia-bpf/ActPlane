@@ -57,6 +57,7 @@ struct {
 	__type(value, __u32);
 } ts_counts SEC(".maps");
 
+#include "pidns.bpf.h"
 #include "capability.bpf.h"
 
 /* BPF implementations of the path/pattern matchers. These run inner byte scans

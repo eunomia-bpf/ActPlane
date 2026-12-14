@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
@@ -742,6 +743,22 @@ int main(int argc, char **argv)
 				fprintf(stderr, "failed to set loop count %d: %s\n", i, strerror(errno));
 				err = -1; goto cleanup;
 			}
+		}
+	}
+
+	/* Translate pids into this loader's PID namespace (pidns.bpf.h); the
+	 * initial namespace (PROC_PID_INIT_INO) keeps raw pids. */
+	{
+		struct stat st;
+		__u32 zero = 0;
+		struct { __u32 ino, level_plus_one; } ns = {};
+
+		if (stat("/proc/self/ns/pid", &st) == 0 && st.st_ino != 0xEFFFFFFCU)
+			ns.ino = (__u32)st.st_ino;
+		if (bpf_map_update_elem(bpf_map__fd(skel->maps.ts_pidns), &zero,
+					&ns, BPF_ANY) < 0) {
+			fprintf(stderr, "failed to set pid namespace: %s\n", strerror(errno));
+			err = -1; goto cleanup;
 		}
 	}
 
