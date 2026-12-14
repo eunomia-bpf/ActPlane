@@ -84,6 +84,14 @@ enum taint_match {
 	TAINT_MATCH_CONTAINS = 4, /* text contains pat (**/dir/** → "/dir/") */
 };
 
+/* OR-ed into the match of an endorse/declassify exec update. Such a gate is
+ * matched against the file exec opened, never against the comm or argv[0] the
+ * caller chose. With exe_ino != 0 it matches only that file's (exe_dev,
+ * exe_ino) at any binfmt level; target then holds the absolute path the
+ * loader stat()ed. With exe_ino == 0 the low bits match target against the
+ * basename of the file exec opened. */
+#define TAINT_MATCH_EXE_FILE 0x80
+
 /* sink operations */
 enum taint_op {
 	TOP_EXEC    = 0, /* exec comm */
@@ -121,6 +129,8 @@ struct taint_update {
 	unsigned int ipv4_mask;
 	int gate_exit_code;       /* TAINT_GATE_IMMEDIATE or 0..255 = stamp on matching exit */
 	unsigned int domain_id;   /* 0 = inherited/global, else cap_state target id */
+	unsigned long long exe_ino; /* TAINT_MATCH_EXE_FILE gate: inode, filled at load */
+	unsigned int exe_dev;       /* ... and kernel s_dev (MKDEV encoding) */
 };
 
 struct taint_rule {

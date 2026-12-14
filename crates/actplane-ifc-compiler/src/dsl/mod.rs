@@ -9,7 +9,7 @@ pub mod parse;
 
 use std::collections::HashMap;
 
-pub use lower::{Compiled, RuleMeta, RuleSourceMeta, compile};
+pub use lower::{Compiled, RuleMeta, RuleSourceMeta, compile, gate_is_identity};
 
 /// Parse + compile DSL source text to a kernel config blob + reason table.
 pub fn compile_str(src: &str) -> Result<Compiled, String> {
@@ -337,7 +337,7 @@ rule secret:
               block exec "git" "push" if UNTRUST and not REVIEWED
               block exec "**/deploy*"         if UNTRUST and not REVIEWED
               because "untrusted input must not drive privileged actions"
-            endorse REVIEWED by exec "**/human-approve"
+            endorse REVIEWED by exec "/usr/local/bin/human-approve"
         "#);
         assert_eq!(c.reasons.len(), 2);
     }
@@ -546,7 +546,7 @@ rule secret:
 
     #[test]
     fn config_blob_is_fixed_size() {
-        const TAINT_CONFIG_SIZE: usize = 74_760;
+        const TAINT_CONFIG_SIZE: usize = 79_880;
         // every policy produces the same fixed-size struct taint_config blob
         let a = ok("rule r:\n  block exec \"git\" if A\n  because \"x\"\n");
         let b = ok(
@@ -558,7 +558,7 @@ rule secret:
 
     #[test]
     fn policy_corpus_files_compile() {
-        const TAINT_CONFIG_SIZE: usize = 74_760;
+        const TAINT_CONFIG_SIZE: usize = 79_880;
         let policies = corpus_policy_sources();
         let mut blob_len = None;
         for (path, src) in &policies {

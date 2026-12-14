@@ -1417,6 +1417,14 @@ static __always_inline void exec_pipe_apply_updates(void)
 	}
 }
 
+static __always_inline void exec_pipe_done_exec_file(void)
+{
+	struct exec_pipe_state *s = exec_pipe_buf();
+
+	if (s)
+		bpf_map_delete_elem(&ts_exec_file, &s->pid);
+}
+
 static __always_inline void exec_pipe_merge_rule(struct exec_pipe_state *s,
 						 struct te_rule_eval *eval,
 						 int rid)
@@ -2415,10 +2423,54 @@ static __always_inline int te_handle_exec(__u32 ref_kind, const void *a,
 	return te_handle_exec_event(pid, target, shown, mode);
 }
 
+/* Record the file exec opened at this binfmt level for endorse/declassify
+ * gates. bprm->interp still equals bprm->filename on the first level; a
+ * binfmt handler that loads an interpreter replaces it. */
+static __noinline int te_record_exec_file(struct linux_binprm *bprm)
+{
+	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	struct te_exec_file *ef;
+	struct file *file;
+	struct inode *inode;
+	__u32 n;
+
+	if (!bprm || !te_pid_active(pid))
+		return 0;
+	file = BPF_CORE_READ(bprm, file);
+	if (!file)
+		return 0;
+	inode = BPF_CORE_READ(file, f_inode);
+	ef = bpf_map_lookup_elem(&ts_exec_file, &pid);
+	if (!ef || BPF_CORE_READ(bprm, interp) == BPF_CORE_READ(bprm, filename)) {
+		struct te_exec_file zero = {};
+
+		bpf_map_update_elem(&ts_exec_file, &pid, &zero, BPF_ANY);
+		ef = bpf_map_lookup_elem(&ts_exec_file, &pid);
+		if (!ef)
+			return 0;
+		bprm_basename(bprm, ef->name, TAINT_PAT_LEN);
+	}
+	n = ef->n;
+	if (n >= TE_EXEC_LEVELS)
+		return 0;
+	ef->dev[n] = BPF_CORE_READ(inode, i_sb, s_dev);
+	ef->ino[n] = BPF_CORE_READ(inode, i_ino);
+	ef->n = n + 1;
+	return 0;
+}
+
 SEC("lsm/bprm_check_security")
 int BPF_PROG(enforce_bprm_check_security, struct linux_binprm *bprm)
 {
+	te_record_exec_file(bprm);
 	return te_handle_exec(TE_REF_BPRM, bprm, 0, TE_MODE_BLOCK);
+}
+
+/* Without BPF-LSM, the same record from an fentry program (needs BTF). */
+SEC("fentry/security_bprm_check")
+int BPF_PROG(record_bprm_check, struct linux_binprm *bprm)
+{
+	return te_record_exec_file(bprm);
 }
 
 SEC("lsm/file_open")
@@ -2630,6 +2682,7 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 			target = as->blob;
 	}
 	te_exec_update_no_args(pid, target);
+	bpf_map_delete_elem(&ts_exec_file, &pid);
 	te_handle_exec(TE_REF_STRINGS, target, scratch->display, te_tracepoint_mode());
 	return 0;
 }
@@ -2699,6 +2752,7 @@ int exec_tp_update_prefix(struct trace_event_raw_sched_process_exec *ctx)
 	exec_pipe_collect_updates(1);
 #endif
 	exec_pipe_apply_updates();
+	exec_pipe_done_exec_file();
 	bpf_tail_call(ctx, &exec_tail, EXEC_TAIL_RULE_SIMPLE);
 	return 0;
 }

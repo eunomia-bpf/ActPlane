@@ -71,6 +71,7 @@ tries to run privileged actions such as `git push` or deployment.
 ```yaml
 version: 1
 policy: |
+  source COMMAND = exec "**"
   source UNTRUST = endpoint "*"
   source UNTRUST = file "**/downloads/**"
 
@@ -79,8 +80,15 @@ policy: |
     block exec "**/deploy*" if UNTRUST and not REVIEWED
     because "untrusted input must not drive privileged actions"
 
-  endorse REVIEWED by exec "**/human-approve"
+  endorse REVIEWED by exec "/usr/local/bin/human-approve"
 ```
+
+The gate is bound to the file at that absolute path when the policy is
+installed: a symlink or a copy named `human-approve` does not count, so the
+gate file must sit outside every path the confined domain can write. A glob
+gate such as `**/human-approve` matches only the name of the executed file,
+and `compile --explain` warns about it. `source COMMAND = exec "**"` is what
+`actplane run` needs to label the launched command.
 
 Review:
 

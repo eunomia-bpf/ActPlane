@@ -1351,6 +1351,52 @@ static __always_inline int te_exec_simple_match(unsigned int kind,
 #define te_exec_rule_match taint_exec_match
 #endif
 
+/* The files one exec opened, one per binfmt level (a script, then its
+ * interpreter), recorded at security_bprm_check and consumed at
+ * sched_process_exec. Endorse/declassify gates match against this, not
+ * against a name the caller of exec chose. */
+#define TE_EXEC_LEVELS 5
+struct te_exec_file {
+	__u32 n;
+	__u32 dev[TE_EXEC_LEVELS];
+	__u64 ino[TE_EXEC_LEVELS];
+	char name[TAINT_TEXT_BUF]; /* basename of the first file exec opened */
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, pid_t);
+	__type(value, struct te_exec_file);
+} ts_exec_file SEC(".maps");
+
+/* 1/0 for a TAINT_MATCH_EXE_FILE gate update, -1 for any other update. */
+static __always_inline int te_exec_gate_match(pid_t pid,
+					      const struct taint_update *u)
+{
+	struct te_exec_file *ef;
+	__u32 n;
+	int hit = 0;
+
+	if (!(u->match & TAINT_MATCH_EXE_FILE))
+		return -1;
+	ef = bpf_map_lookup_elem(&ts_exec_file, &pid);
+	if (!ef)
+		return 0;
+	if (u->exe_ino) {
+		n = ef->n;
+#pragma clang loop unroll(full)
+		for (int i = 0; i < TE_EXEC_LEVELS; i++)
+			hit |= i < n && ef->ino[i] == u->exe_ino &&
+			       ef->dev[i] == u->exe_dev;
+		return hit;
+	}
+	/* An absolute gate the loader did not resolve never matches by name. */
+	if (u->target[0] == '/')
+		return 0;
+	return te_exec_rule_match(u->match & ~TAINT_MATCH_EXE_FILE, ef->name,
+				  u->target);
+}
+
 static int te_update_cb(__u32 i, void *vc)
 {
 	struct te_update_ctx *c = vc;
@@ -1406,7 +1452,8 @@ static int te_exec_update_simple_cb(__u32 i, void *vc)
 		return 0;
 	if (u.domain_id != c->domain_id)
 		return 0;
-	if (!te_exec_simple_match(u.match, c->target, u.target))
+	int gate = te_exec_gate_match(c->pid, &u);
+	if (!gate || (gate < 0 && !te_exec_simple_match(u.match, c->target, u.target)))
 		return 0;
 #ifndef ACTPLANE_LEGACY_KERNEL
 	if (u.arg[0] != '\0') {
@@ -1440,7 +1487,8 @@ static int te_exec_update_prefix_cb(__u32 i, void *vc)
 		return 0;
 	if (u.domain_id != c->domain_id)
 		return 0;
-	if (u.match == TAINT_MATCH_EXACT || u.match == TAINT_MATCH_ANY)
+	if (u.match == TAINT_MATCH_EXACT || u.match == TAINT_MATCH_ANY ||
+	    (u.match & TAINT_MATCH_EXE_FILE)) /* gates: simple pass */
 		return 0;
 	if (!taint_exec_match(u.match, c->target, u.target))
 		return 0;
@@ -1481,7 +1529,8 @@ static int te_exec_update_no_args_cb(__u32 i, void *vc)
 		return 0;
 	if (u.arg[0] != '\0')
 		return 0;
-	if (!taint_exec_match(u.match, c->target, u.target))
+	int gate = te_exec_gate_match(c->pid, &u);
+	if (!gate || (gate < 0 && !taint_exec_match(u.match, c->target, u.target)))
 		return 0;
 	c->add |= u.add;
 	c->del |= u.del;
@@ -1576,7 +1625,8 @@ static __always_inline void te_collect_endpoint_updates(struct te_update_ctx *c)
 }
 
 /* on exec: apply compiled updates for labels, declassification, gates, and
- * exec-side invalidators. All exec patterns are matched on comm. */
+ * exec-side invalidators. Exec patterns are matched on comm, except
+ * endorse/declassify gates (TAINT_MATCH_EXE_FILE, see te_exec_gate_match). */
 static __always_inline void te_store_proc_domain(pid_t pid, __u32 domain_id,
 						 struct proc_state *state)
 {

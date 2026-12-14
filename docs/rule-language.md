@@ -223,8 +223,20 @@ matching: `exec "git"` is equivalent to `exec "**/git"`.
 `declassify` and `endorse` are label transforms. `declassify L by exec G`
 removes label `L` when the process runs gate `G`; `endorse L by exec G` adds
 label `L` when the process runs gate `G`. A common pattern is to label external
-input as `UNTRUST`, then `endorse REVIEWED by exec "**/human-approve"` so later
-rules can require `REVIEWED`.
+input as `UNTRUST`, then `endorse REVIEWED by exec "/usr/local/bin/human-approve"`
+so later rules can require `REVIEWED`.
+
+A gate is identified by the file the kernel executes, never by the `comm` or
+`argv[0]` the caller chose. A gate written as an absolute path with no glob is
+bound, when the policy is installed, to the device and inode of that file
+(symlinks followed): a symlink to another binary or a copy of the gate does not
+match. Install refuses a gate path that does not resolve, or that sits on a file
+system whose `stat()` reports a different device or inode than exec sees
+(overlayfs, btrfs or bcachefs subvolumes). Any other gate pattern, such as
+`**/human-approve`, matches the name of the executed file (a script, or its
+interpreter), so any file with that name counts, including a copy the agent
+makes; `compile --explain` and `doctor` warn about it. Keep a gate file outside
+every path the confined domain can write.
 
 The `exits N` qualifier is only valid on `after exec`; it makes the gate open on
 process exit rather than at exec time, and only for normal exit status `N`. The
@@ -264,8 +276,11 @@ rule no-injected-priv:
   kill  exec "git" "push"  if UNTRUST and not REVIEWED
   block exec "**/deploy*"  if UNTRUST and not REVIEWED
   because "privileged action is derived from untrusted task input; needs review"
-endorse REVIEWED by exec "**/human-approve"
+endorse REVIEWED by exec "/usr/local/bin/human-approve"
 ```
+The gate file must sit outside every path the confined domain can write (§2).
+Under `actplane run`, also declare `source COMMAND = exec "**"` so the launched
+command carries the `COMMAND` label (see `test/policies/02_prompt_injection_review.yaml`).
 
 ### E3 — Mandatory mediation (must pass through a gate)
 **Scenario**: the production DB file may only be touched by the approved migration tool, never opened ad-hoc by the agent. **Why**: encode "the only sanctioned path", not just "who". Pure lineage gate, no label.
