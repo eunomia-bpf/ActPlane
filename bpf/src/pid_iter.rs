@@ -12,6 +12,9 @@ use aya::maps::HashMap;
 use aya::programs::Iter;
 use aya::{Btf, EbpfLoader};
 
+/// Slots in the iterator's `want` array (`MAX_WANT` in `pid_iter.bpf.c`).
+const MAX_WANT: usize = 4;
+
 #[repr(align(8))]
 struct Aligned<T: ?Sized>(T);
 static OBJECT: &Aligned<[u8]> =
@@ -43,8 +46,17 @@ pub(crate) fn initial_pids(ns: u32, pids: &[i32]) -> io::Result<Vec<i32>> {
 }
 
 fn lookup(ns: u32, pids: &[i32]) -> io::Result<Vec<Option<i32>>> {
+    if pids.len() > MAX_WANT {
+        return Err(io::Error::other(format!(
+            "pid iterator: at most {MAX_WANT} pids at a time"
+        )));
+    }
+    let mut want = [0i32; MAX_WANT];
+    want[..pids.len()].copy_from_slice(pids);
+
     let mut loader = EbpfLoader::new();
     loader.override_global("target_ns", &ns, true);
+    loader.override_global("want", &want, true);
     let mut bpf = loader
         .load(&OBJECT.0)
         .map_err(|e| fail("load object", &e))?;

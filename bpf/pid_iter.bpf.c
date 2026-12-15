@@ -5,9 +5,13 @@
  *
  * A runtime inside a child namespace (WSL2, containers) only knows its own
  * namespace's pids. Walking the tasks as that runtime, the iterator records
- * one entry per process of the namespace `target_ns`:
+ * the processes of the namespace `target_ns` whose namespace pid is listed in
+ * `want`:
  *
  *   pids[<pid at the reader's namespace level>] = <initial-ns pid>
+ *
+ * Only the requested pids are stored, so the map stays tiny however many
+ * processes the namespace has.
  *
  * Results go to a map, not to the iterator's seq_file. Some kernel builds
  * (for example Ubuntu mainline 6.0.19) carry hundreds of duplicate
@@ -19,14 +23,18 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
+#define MAX_WANT 4
+
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 /* nsfs inode of the reader's PID namespace; set by userspace before load. */
 const volatile __u32 target_ns = 0;
+/* Namespace pids to translate; 0 marks an unused slot. */
+const volatile __s32 want[MAX_WANT] = {};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 32768);
+	__uint(max_entries, 8);
 	__type(key, __u32);
 	__type(value, __s32);
 } pids SEC(".maps");
@@ -42,6 +50,8 @@ int dump_pids(struct bpf_iter__task *ctx)
 	unsigned long off;
 	__u32 local;
 	__s32 kernel;
+	int i;
+	int hit = 0;
 
 	/* One entry per process: skip non-leader threads. */
 	if (!task || task->pid != task->tgid)
@@ -61,6 +71,14 @@ int dump_pids(struct bpf_iter__task *ctx)
 
 	/* Drop processes of sibling namespaces that reuse the same number. */
 	if (BPF_CORE_READ(up.ns, ns.inum) != target_ns)
+		return 0;
+
+#pragma unroll
+	for (i = 0; i < MAX_WANT; i++) {
+		if (want[i] && want[i] == up.nr)
+			hit = 1;
+	}
+	if (!hit)
 		return 0;
 
 	local = up.nr;
