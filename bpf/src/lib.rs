@@ -23,6 +23,7 @@ use aya::programs::{BtfTracePoint, Lsm, ProgramFd, TracePoint};
 use aya::{Btf, Ebpf, EbpfLoader};
 
 pub mod capability;
+mod pid_iter;
 use capability::{
     CapState, DeltaRequest, AUTH_ADD_LABEL, AUTH_BIND_RULE, AUTH_DECLASSIFY, AUTH_DELEGATE,
     AUTH_NARROW_SCOPE, AUTH_REQUIRE_GATE, TARGET_CHILD, TARGET_SELF,
@@ -1996,11 +1997,6 @@ impl Loader {
             }
             validate_legacy_config(&cfg)?;
             raise_legacy_memlock_limit()?;
-            if runtime_pidns_ino() != 0 {
-                eprintln!(
-                    "ActPlane: warning: the Linux 5.10-6.0 engine cannot translate pids from a non-initial PID namespace; rules will not fire for processes started here"
-                );
-            }
             groups = group_legacy_config(&mut cfg);
         }
 
@@ -2482,6 +2478,21 @@ impl CompatibilityLoader {
         label: u64,
     ) -> io::Result<Self> {
         let mut loader = Loader::load_legacy(config_blob)?;
+        // The legacy object has no pid translation in the kernel and keys its
+        // maps by initial-namespace pids, so translate the two pids it is given.
+        // Anything it follows later is found by fork inheritance.
+        let (control_pid, target_pid) = match runtime_pidns_ino() {
+            0 => (control_pid, target_pid),
+            ns => {
+                let pids = pid_iter::initial_pids(ns, &[control_pid, target_pid]).map_err(|e| {
+                    err(format!(
+                        "cannot map pids from {} to the initial namespace, so rules would not fire: {e}; run from the initial PID namespace or on Linux 6.1+",
+                        describe_pidns(ns)
+                    ))
+                })?;
+                (pids[0], pids[1])
+            }
+        };
         loader.protect_pid(control_pid)?;
         loader.seed_global_label(target_pid, label)?;
         Ok(Self(loader))
@@ -3997,6 +4008,104 @@ os.execv({hit:?}, [{hit:?}])
             .next()?
             .parse()
             .ok()
+    }
+
+    /// The legacy (5.10-6.0) engine has no translation in the kernel, so the
+    /// loader must translate namespace pids itself. That depends on which
+    /// namespace the runtime reads from, so the test runs inside a real one: it
+    /// re-runs itself under `unshare --pid`.
+    #[test]
+    #[ignore = "requires root/CAP_BPF, unshare(1), and loads live eBPF programs"]
+    fn legacy_pid_namespace_kill_smoke() {
+        const INNER: &str = "ACTPLANE_LEGACY_PIDNS_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let status = std::process::Command::new("unshare")
+                .args(["--pid", "--fork", "--mount-proc", "--"])
+                .arg(std::env::current_exe().expect("test binary"))
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("tests::legacy_pid_namespace_kill_smoke")
+                .env(INNER, "1")
+                .status()
+                .expect("run test under unshare");
+            assert!(status.success(), "test failed inside the PID namespace");
+            return;
+        }
+
+        let _guard = live_bpf_test_guard();
+        // `run` on these kernels loads the default hook profile. The guard's
+        // "full" profile adds hooks the 5.15 verifier rejects, which is not
+        // what this test is about.
+        std::env::remove_var("ACTPLANE_HOOK_PROFILE");
+        assert_ne!(
+            runtime_pidns_ino(),
+            0,
+            "test must run in a non-initial PID namespace"
+        );
+        let tmp =
+            std::env::temp_dir().join(format!("actplane-legacy-pidns-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hit_path = tmp.join("aplegacykill");
+        std::fs::copy("/bin/true", &hit_path).expect("copy /bin/true");
+        let hit = hit_path.to_string_lossy().to_string();
+
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_EXEC;
+        cfg.rules[0].m = 0; // TAINT_MATCH_EXACT
+        cfg.rules[0].effect = EFFECT_KILL;
+        cfg.rules[0].rule_id = 0;
+        set_cstr(&mut cfg.rules[0].target, "aplegacykill");
+        let policy = config_blob(&cfg);
+
+        // The child forks and execs the matching binary, so this also checks
+        // that the seeded label is inherited. `$?` is 137 when it was killed.
+        let mut target = spawn_stopped_shell(&format!("{hit}; exit $?"));
+        wait_until_stopped(&target);
+        let ns_pid = target.id() as i32;
+        assert!(
+            ns_pid < 1000,
+            "pid {ns_pid} should be the namespace's own pid"
+        );
+
+        let mut loader = CompatibilityLoader::load(&policy, std::process::id() as i32, ns_pid, 1)
+            .expect("load legacy engine with namespace pids");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(unsafe { libc::kill(ns_pid, libc::SIGCONT) }, 0, "resume");
+        let status = match wait_child_timeout(&mut target, std::time::Duration::from_secs(3)) {
+            Some(status) => status,
+            None => {
+                let _ = target.kill();
+                let _ = target.wait();
+                panic!("kill rule did not fire for a process in a PID namespace");
+            }
+        };
+        assert_eq!(status.code(), Some(137), "child status {status:?}");
+        let v = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("kill violation");
+        assert_eq!(v.effect, EFFECT_KILL as u32);
+        assert!(v.killed, "kill violation did not set killed=true: {v:?}");
+        assert!(
+            v.target.ends_with("aplegacykill"),
+            "target was {}",
+            v.target
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
