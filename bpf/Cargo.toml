@@ -15,4 +15,4 @@ path = "src/lib.rs"
 [dependencies]
 aya = "0.14"
 libc = "0.2"
-libbpf-sys = "1.7"
+libbpf-sys = "2.0"
