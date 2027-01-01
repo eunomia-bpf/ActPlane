@@ -248,15 +248,13 @@ static int tracepoint_autoload_needed(const char *name, unsigned int features,
 		"handle_fork", "handle_exit", "cap_drain_tick",
 	};
 	static const char *const file_open[] = {
-		"trace_openat", "trace_openat_exit", "trace_open",
-		"trace_open_exit", "trace_openat2", "trace_openat2_exit",
+		"trace_raw_open_enter", "trace_openat_exit",
+		"trace_open_exit", "trace_openat2_exit",
 	};
 	static const char *const file_write_path[] = {
-		"trace_creat", "trace_creat_exit", "trace_truncate",
-		"trace_truncate_exit", "trace_unlink", "trace_unlinkat",
-		"trace_rename", "trace_rename_exit", "trace_renameat",
-		"trace_renameat_exit", "trace_renameat2",
-		"trace_renameat2_exit",
+		"trace_raw_write_path_enter", "trace_creat_exit",
+		"trace_truncate_exit", "trace_rename_exit",
+		"trace_renameat_exit", "trace_renameat2_exit",
 	};
 	static const char *const rename_rule_exit[] = {
 		"trace_rename_exit", "trace_renameat_exit",
