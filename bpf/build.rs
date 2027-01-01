@@ -52,6 +52,28 @@ fn main() {
             .unwrap_or_else(|e| panic!("copy {} -> prebuilt: {e}", legacy_built.display()));
     }
 
+    // The pid iterator used by the legacy (5.10-6.0) engine is a separate, tiny
+    // object.
+    let iter_prebuilt = manifest.join("prebuilt/pid_iter.bpf.o");
+    println!("cargo:rerun-if-changed={}", iter_prebuilt.display());
+    if rebuild || !iter_prebuilt.exists() {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest.join("pid_iter.bpf.c").display()
+        );
+        let status = Command::new("make")
+            .arg("-C")
+            .arg(&manifest)
+            .arg(".output/pid_iter.bpf.o")
+            .status()
+            .expect("run make -C bpf .output/pid_iter.bpf.o");
+        assert!(status.success(), "building pid_iter.bpf.o failed");
+        std::fs::copy(manifest.join(".output/pid_iter.bpf.o"), &iter_prebuilt)
+            .unwrap_or_else(|e| panic!("copy pid_iter.bpf.o -> prebuilt: {e}"));
+    }
+    std::fs::copy(&iter_prebuilt, out.join("pid_iter.bpf.o"))
+        .unwrap_or_else(|e| panic!("copy pid_iter.bpf.o -> OUT_DIR: {e}"));
+
     let src = if prebuilt.exists() { &prebuilt } else { &built };
     std::fs::copy(src, out.join("process.bpf.o"))
         .unwrap_or_else(|e| panic!("copy {} -> OUT_DIR: {e}", src.display()));
