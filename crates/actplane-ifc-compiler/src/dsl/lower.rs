@@ -793,6 +793,19 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// Construct a `Compiled` carrying only rule metadata (for diagnostics and unit tests).
+    pub fn from_meta(meta: Vec<RuleMeta>) -> Self {
+        let reasons = meta.iter().map(|m| m.reason.clone()).collect();
+        Self {
+            bytes: Vec::new(),
+            reasons,
+            meta,
+            labels: std::collections::HashMap::new(),
+            endpoint_resolutions: std::collections::HashMap::new(),
+            config: unsafe { std::mem::zeroed() },
+        }
+    }
+
     /// The lowered kernel tables this policy compiled to, bounded to the
     /// `n_updates`/`n_rules` rows actually in use (the rest of the fixed blob
     /// is zero padding).

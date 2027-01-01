@@ -99,13 +99,7 @@ mod tests {
     }
 
     fn compiled(rules: Vec<RuleMeta>) -> Compiled {
-        Compiled {
-            bytes: Vec::new(),
-            reasons: rules.iter().map(|m| m.reason.clone()).collect(),
-            meta: rules,
-            labels: std::collections::HashMap::new(),
-            endpoint_resolutions: std::collections::HashMap::new(),
-        }
+        Compiled::from_meta(rules)
     }
 
     #[test]
