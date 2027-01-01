@@ -313,12 +313,22 @@ struct {
 	__type(value, struct io_pend);
 } ts_iopend SEC(".maps");
 
+/*
+ * Passed from the stack to bpf_map_update_elem(), so it must have no implicit
+ * padding: older verifiers (5.15, for example) reject a helper read of
+ * uninitialized stack bytes ("invalid indirect read from stack"). `pad` is
+ * named so the designated initializer zeroes it.
+ */
 struct mmap_pend {
 	int fd;
+	__u32 pad;
 	__u64 len;
 	unsigned long prot;
 	unsigned long flags;
 };
+_Static_assert(sizeof(struct mmap_pend) ==
+		       2 * sizeof(__u32) + sizeof(__u64) + 2 * sizeof(unsigned long),
+	       "struct mmap_pend must have no implicit padding");
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 16384);
