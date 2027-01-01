@@ -36,12 +36,32 @@ kill > block > notify
 | --- | --- | --- | --- |
 | `exec "git"` | Yes, with BPF-LSM | Yes | Executable identity can be denied pre-op. |
 | `exec "git" "push"` | Not pre-op today | Yes | Argv-token predicates are observed after exec; use `kill`. |
-| `open file PAT` | Yes, with BPF-LSM | Yes | Use for mandatory mediation and protected files. |
-| `read file PAT` | Yes, with BPF-LSM | Yes | Also introduces source labels from file sources. |
-| `write file PAT` | Yes, with BPF-LSM | Yes | Covers writes, creates, truncates when hooks are active. |
-| `unlink file PAT` | Yes, with BPF-LSM | Yes | Use for destructive-operation policy. |
+| `open file PAT` | Yes, with BPF-LSM | Yes | Use for mandatory mediation and protected files. Not accepted by the pinned engine; see below. |
+| `read file PAT` | Yes, with BPF-LSM | Yes | Also introduces source labels from file sources. A `read` rule is not accepted by the pinned engine; see below. |
+| `write file PAT` | Yes, with BPF-LSM | Yes | Covers writes, creates, truncates when hooks are active. Not accepted by the pinned engine; see below. |
+| `unlink file PAT` | Yes, with BPF-LSM | Yes | Use for destructive-operation policy. Not accepted by the pinned engine; see below. |
 | `connect endpoint PAT` | Yes for supported endpoint forms, with BPF-LSM | Yes | Numeric IPv4 support is strongest today. |
 | `recv endpoint PAT` | Yes for connected IPv4 recv, with BPF-LSM | Yes | Endpoint-source ingress support depends on hook profile. |
+
+### File rules and the pinned engine
+
+On Linux 6.1 and newer, `actplane run`, `watch`, MCP auto-attach and child
+runs apply the policy as a runtime delta to the pinned singleton engine. That
+engine is loaded with hook classes reserved (file flow, network, block hooks)
+but without file sink rule matching or path contains/suffix matchers, so a
+policy that needs them is refused at startup with an error such as
+`requires features not enabled when the eBPF engine was loaded: write sink
+rules`. This covers:
+
+- rules on `read`, `open`, `write` and `unlink` file operations;
+- path patterns that lower to contains or suffix matchers, in rules or
+  sources (`compile --explain` shows the lowered matcher).
+
+Exec, connect and recv rules, and file sources with exact, prefix or any
+patterns, work with the pinned engine. On Linux 5.10-6.0, `run` loads a
+static engine from the policy itself, and file rules are enabled there when
+the policy uses them. Loading the engine directly with the policy, as
+`script/e2e_examples.sh` does with `bpf/process --config`, also enables them.
 
 ## Pattern Support
 
@@ -54,7 +74,7 @@ kill > block > notify
 | Endpoint numeric IPv4, e.g. `10.0.0.` or `127.` | Supported | This is the recommended endpoint policy form today. |
 | Hostname endpoint glob | Surface syntax accepted, kernel support limited | `compile --explain` reports support details. |
 | IPv6 endpoint glob | Surface syntax accepted, kernel support limited | `compile --explain` reports support details. |
-| Path contains/suffix in runtime deltas | Requires profile reservation | Deltas cannot introduce hook/matcher classes not reserved at load time. |
+| Path contains/suffix in runtime deltas | Not accepted by the pinned engine | No hook profile reserves these matcher classes; see [File rules and the pinned engine](#file-rules-and-the-pinned-engine). |
 
 ## Hook Profiles
 
