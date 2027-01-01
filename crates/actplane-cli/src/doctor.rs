@@ -10,7 +10,7 @@ use crate::config::{
     feedback_paths, load_policy, resolve_policy,
 };
 use crate::dsl::ast::{Clause, Cond, Effect, Expr, Kind, Op, Policy, Source};
-use crate::runtime::{have_bpf_caps, passwordless_sudo_available};
+use crate::runtime::{have_bpf_caps, non_initial_pid_namespace, passwordless_sudo_available};
 use crate::setup::{codex_hook_has_actplane_command, project_mcp_auto_attach_ok};
 use crate::{Result, dsl};
 use actplane_runtime::PolicyInput;
@@ -2298,6 +2298,7 @@ fn endpoint_pattern_is_numeric_ipv4(pat: &str) -> bool {
 pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
     println!("ActPlane doctor\n");
     let mut problems = 0;
+    let mut policy_for_modes: Option<(Policy, dsl::Compiled)> = None;
 
     doctor_path_actplane(&mut problems);
 
@@ -2325,6 +2326,9 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
                     println!("✓ feedback file: {}", feedback.feedback.display());
                     println!("✓ audit log: {}", feedback.audit.display());
                     println!("✓ event log: {}", feedback.events.display());
+                    if let Ok(parsed) = dsl::parse::parse(&resolved.source) {
+                        policy_for_modes = Some((parsed, compiled));
+                    }
                 }
                 Err(e) => {
                     problems += 1;
@@ -2339,6 +2343,16 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
             let cwd = std::env::current_dir()?;
             doctor_agent_files(&cwd, &mut problems);
         }
+    }
+
+    if let Some(ino) = non_initial_pid_namespace() {
+        problems += 1;
+        println!(
+            "✗ PID namespace: pid:[{ino}] is not the initial one; the eBPF engine cannot \
+             match processes started here (run ActPlane from the host's initial PID namespace)"
+        );
+    } else {
+        println!("✓ PID namespace: initial");
     }
 
     if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
@@ -2357,20 +2371,25 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
         println!("✗ eBPF privilege: run/watch needs sudo or CAP_BPF+CAP_SYS_ADMIN");
     }
 
-    let lsm = active_lsms().unwrap_or_default();
-    if lsm_list_has_bpf(&lsm) {
-        println!("✓ BPF-LSM: active ({})", lsm.trim());
-    } else if let Some(source) = bpf_lsm_configured_for_next_boot() {
-        println!(
-            "⚠ BPF-LSM: configured for next boot in {}; reboot pending ({})",
-            source.display(),
-            lsm.trim()
-        );
-    } else {
-        println!(
-            "⚠ BPF-LSM: not active; `block` rules will not fire ({})",
-            lsm.trim()
-        );
+    let lsm = active_lsms();
+    let force_tracepoint = std::env::var_os("ACTPLANE_FORCE_TRACEPOINT").is_some();
+    let next_boot = match lsm.as_deref() {
+        Some(list) if !lsm_list_has_bpf(list) => bpf_lsm_configured_for_next_boot(),
+        _ => None,
+    };
+    println!(
+        "{}",
+        bpf_lsm_status_line(lsm.as_deref(), next_boot.as_deref())
+    );
+
+    let lsm_bpf = lsm.as_deref().is_some_and(lsm_list_has_bpf) && !force_tracepoint;
+    let modes = enforcement_mode_report(
+        policy_for_modes.as_ref().map(|(p, c)| (p, c)),
+        lsm_bpf,
+        force_tracepoint,
+    );
+    for line in modes {
+        println!("{}", line);
     }
 
     println!("\nunprivileged backend (`--backend unprivileged`, static clauses only):");
@@ -2391,6 +2410,106 @@ pub(crate) fn doctor(cli: &PolicyInput) -> Result<i32> {
         println!("\n✗ setup has {} problem(s).", problems);
         Ok(1)
     }
+}
+
+/// Describe which enforcement modes this host provides, which `block`
+/// clauses of the loaded policy cannot pre-deny here, and how far each way of
+/// starting ActPlane reaches back. Pure so it can be tested without a host.
+fn enforcement_mode_report(
+    policy: Option<(&Policy, &dsl::Compiled)>,
+    lsm_bpf: bool,
+    force_tracepoint: bool,
+) -> Vec<String> {
+    let mut lines = vec!["\nEnforcement modes:".to_string()];
+    if lsm_bpf {
+        lines.push(
+            "✓ block: pre-operation denial; the BPF-LSM hook returns EPERM before the operation commits"
+                .into(),
+        );
+    } else if force_tracepoint {
+        lines.push(
+            "⚠ block: unavailable; ACTPLANE_FORCE_TRACEPOINT is set, so `block` rules will not fire"
+                .into(),
+        );
+    } else {
+        lines.push(
+            "⚠ block: unavailable without active BPF-LSM; `block` rules will not fire".into(),
+        );
+    }
+    lines.push(
+        "✓ kill: post-operation; terminates the matching task, the triggering syscall may already have completed"
+            .into(),
+    );
+    lines
+        .push("✓ notify: observation only; the operation proceeds and feedback is recorded".into());
+
+    if let Some((policy, compiled)) = policy {
+        let mut total = 0usize;
+        let mut degraded = Vec::new();
+        for rule in &policy.rules {
+            for clause in &rule.clauses {
+                if clause.effect != Effect::Block {
+                    continue;
+                }
+                total += 1;
+                let support = clause_support_detail(
+                    compiled,
+                    Effect::Block,
+                    clause.op,
+                    clause.target.kind,
+                    &clause.target.pattern,
+                    clause.target.arg.as_deref(),
+                    lsm_bpf,
+                );
+                if !support.pre_op {
+                    let mut detail = support.reason;
+                    if !support.limitations.is_empty() {
+                        detail.push_str("; ");
+                        detail.push_str(&support.limitations.join("; "));
+                    }
+                    degraded.push(format!(
+                        "    - rule {} clause {}: block {} -> {}",
+                        rule.name,
+                        clause.source_index + 1,
+                        event_summary(
+                            clause.op,
+                            &clause.target.pattern,
+                            clause.target.arg.as_deref()
+                        ),
+                        detail
+                    ));
+                }
+            }
+        }
+        if total == 0 {
+            lines.push("  policy: no `block` clauses".into());
+        } else if degraded.is_empty() {
+            lines.push(format!(
+                "✓ policy: all {} `block` clause(s) pre-deny on this host",
+                total
+            ));
+        } else {
+            lines.push(format!(
+                "⚠ policy: {} of {} `block` clause(s) cannot pre-deny here; the operation proceeds:",
+                degraded.len(),
+                total
+            ));
+            lines.extend(degraded);
+        }
+    }
+
+    lines.push("\nProtection boundary:".into());
+    lines.push("  sudo -E actplane run -- <cmd>: covered from process start".into());
+    lines.push(
+        "  actplane mcp --auto-attach-parent: covers the agent from when it starts the MCP server"
+            .into(),
+    );
+    lines.push(
+        "  actplane attach --pid <pid>: post-hoc; earlier reads, writes, flows and labels are not reconstructed"
+            .into(),
+    );
+    lines.push("  per-clause detail: actplane compile --explain".into());
+    lines
 }
 
 pub(crate) fn list_domains(cli: &PolicyInput) -> Result<i32> {
@@ -2562,6 +2681,32 @@ fn active_lsms() -> Option<String> {
     std::fs::read_to_string("/sys/kernel/security/lsm").ok()
 }
 
+/// `active` is the content of /sys/kernel/security/lsm, or `None` when it could
+/// not be read; only a list that was actually read can say "not active".
+fn bpf_lsm_status_line(active: Option<&str>, next_boot: Option<&Path>) -> String {
+    match active.map(str::trim).filter(|list| !list.is_empty()) {
+        None => "⚠ BPF-LSM: cannot read /sys/kernel/security/lsm, so the active LSM list \
+                 is unknown; if securityfs is not mounted (`mount | grep securityfs`), run \
+                 `sudo mount -t securityfs securityfs /sys/kernel/security`, otherwise rerun \
+                 `sudo actplane doctor`"
+            .to_string(),
+        Some(list) if lsm_list_has_bpf(list) => {
+            format!("✓ BPF-LSM: active ({})", list)
+        }
+        Some(list) => match next_boot {
+            Some(source) => format!(
+                "⚠ BPF-LSM: configured for next boot in {}; reboot pending ({})",
+                source.display(),
+                list
+            ),
+            None => format!(
+                "⚠ BPF-LSM: not active; `block` rules will not fire ({})",
+                list
+            ),
+        },
+    }
+}
+
 fn lsm_list_has_bpf(lsms: &str) -> bool {
     lsms.split(',').any(|name| name.trim() == "bpf")
 }
@@ -2591,6 +2736,105 @@ fn text_has_bpf_lsm_arg(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn modes_for(source: &str, lsm_bpf: bool, force_tracepoint: bool) -> Vec<String> {
+        let policy = dsl::parse::parse(source).expect("policy parses");
+        let compiled = dsl::compile_str(source).expect("policy compiles");
+        enforcement_mode_report(Some((&policy, &compiled)), lsm_bpf, force_tracepoint)
+    }
+
+    const BLOCK_POLICY: &str = r#"
+rule protect_env:
+  block open file "**/.env"
+  because "do not open .env"
+"#;
+
+    const ARGV_BLOCK_POLICY: &str = r#"
+rule no_push:
+  block exec "git" "push"
+  because "do not push"
+"#;
+
+    #[test]
+    fn modes_report_block_unavailable_on_tracepoint_only_host() {
+        let lines = modes_for(BLOCK_POLICY, false, false);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("⚠ block: unavailable without active BPF-LSM"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("✓ kill: post-operation"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("✓ notify: observation only"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 of 1 `block` clause(s) cannot pre-deny"))
+        );
+        assert!(lines.iter().any(|l| l.contains("rule protect_env clause 1: block open \"**/.env\" -> BPF-LSM is not active on this host")));
+    }
+
+    #[test]
+    fn modes_report_forced_tracepoint() {
+        let lines = modes_for(BLOCK_POLICY, false, true);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("ACTPLANE_FORCE_TRACEPOINT is set"))
+        );
+    }
+
+    #[test]
+    fn modes_report_supported_pre_op_block_with_bpf_lsm() {
+        let lines = modes_for(BLOCK_POLICY, true, false);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("✓ block: pre-operation denial"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "✓ policy: all 1 `block` clause(s) pre-deny on this host")
+        );
+    }
+
+    #[test]
+    fn modes_report_argv_exec_block_even_with_bpf_lsm() {
+        let lines = modes_for(ARGV_BLOCK_POLICY, true, false);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 of 1 `block` clause(s) cannot pre-deny"))
+        );
+        assert!(lines.iter().any(|l| {
+            l.contains("block exec \"**/git\" \"push\" -> argv is only available after exec")
+                && l.contains("use kill exec")
+        }));
+    }
+
+    #[test]
+    fn modes_report_protection_boundary_without_policy() {
+        let lines = enforcement_mode_report(None, false, false);
+        assert!(!lines.iter().any(|l| l.contains("policy:")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("actplane run -- <cmd>: covered from process start"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("attach --pid <pid>: post-hoc"))
+        );
+    }
+
     #[test]
     fn lsm_parser_requires_exact_bpf_token() {
         assert!(lsm_list_has_bpf("lockdown,capability,bpf"));
@@ -2601,5 +2845,33 @@ mod tests {
         assert!(!text_has_bpf_lsm_arg(
             "BOOT_IMAGE=/vmlinuz lsm=landlock,lockdown,yama,bpfish"
         ));
+    }
+
+    #[test]
+    fn bpf_lsm_status_does_not_report_unreadable_list_as_reboot_pending() {
+        let cmdline = Path::new("/proc/cmdline");
+        let unreadable = bpf_lsm_status_line(None, None);
+        assert!(unreadable.contains("cannot read /sys/kernel/security/lsm"));
+        assert!(!unreadable.contains("reboot pending"));
+        assert!(unreadable.contains("mount -t securityfs securityfs /sys/kernel/security"));
+        assert_eq!(
+            bpf_lsm_status_line(Some("capability,landlock,yama,bpf,ima\n"), None),
+            "✓ BPF-LSM: active (capability,landlock,yama,bpf,ima)"
+        );
+        assert!(
+            bpf_lsm_status_line(Some("capability,landlock"), Some(cmdline))
+                .contains("configured for next boot in /proc/cmdline; reboot pending")
+        );
+        assert!(
+            bpf_lsm_status_line(Some("capability,landlock"), None)
+                .starts_with("⚠ BPF-LSM: not active")
+        );
+        let empty = bpf_lsm_status_line(Some("  \n"), Some(cmdline));
+        assert!(empty.contains("cannot read /sys/kernel/security/lsm"));
+        assert!(!empty.contains("reboot pending ()"));
+        assert_eq!(
+            bpf_lsm_status_line(Some("capability,landlock,bpf\n"), Some(cmdline)),
+            "✓ BPF-LSM: active (capability,landlock,bpf)"
+        );
     }
 }
