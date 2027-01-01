@@ -2025,7 +2025,7 @@ impl Loader {
                 level_plus_one: 0,
             };
             pidns
-                .set(0, cfg, 0)
+                .set(0, &cfg, 0)
                 .map_err(|e| err(format!("ts_pidns[0]: {e}")))?;
         }
         let has_recv = hook_budget.has_recv();
@@ -2158,7 +2158,7 @@ impl Loader {
             level_plus_one: 0,
         };
         pidns
-            .set(0, cfg, 0)
+            .set(0, &cfg, 0)
             .map_err(|e| err(format!("ts_pidns[0]: {e}")))
     }
 
