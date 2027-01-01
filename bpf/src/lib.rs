@@ -19,10 +19,11 @@ use std::sync::Mutex;
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, ProgramArray, RingBuf};
 use aya::programs::links::FdLink;
-use aya::programs::{Lsm, ProgramFd, TracePoint};
+use aya::programs::{BtfTracePoint, Lsm, ProgramFd, TracePoint};
 use aya::{Btf, Ebpf, EbpfLoader};
 
 pub mod capability;
+mod pid_iter;
 use capability::{
     CapState, DeltaRequest, AUTH_ADD_LABEL, AUTH_BIND_RULE, AUTH_DECLASSIFY, AUTH_DELEGATE,
     AUTH_NARROW_SCOPE, AUTH_REQUIRE_GATE, TARGET_CHILD, TARGET_SELF,
@@ -214,6 +215,37 @@ unsafe impl aya::Pod for CRule {}
 unsafe impl aya::Pod for ProcState {}
 unsafe impl aya::Pod for PidDomainKey {}
 unsafe impl aya::Pod for CapPolicyMask {}
+
+/// bpf/pidns.bpf.h: struct te_pidns_cfg.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+struct PidNsCfg {
+    ino: u32,
+    level_plus_one: u32,
+}
+
+unsafe impl aya::Pod for PidNsCfg {}
+
+/// `PROC_PID_INIT_INO`: the nsfs inode of the initial PID namespace.
+const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// The nsfs inode of this process's PID namespace, or 0 for the initial
+/// namespace (and when it cannot be read), where the engine uses raw pids.
+fn runtime_pidns_ino() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self/ns/pid") {
+        Ok(m) if m.ino() != PROC_PID_INIT_INO => m.ino() as u32,
+        _ => 0,
+    }
+}
+
+fn describe_pidns(ino: u32) -> String {
+    if ino == 0 {
+        "the initial PID namespace".to_string()
+    } else {
+        format!("PID namespace pid:[{ino}]")
+    }
+}
 
 // ringbuf event (bpf/process.h: struct event).
 const EVENT_TYPE_TAINT_VIOLATION: i32 = 3;
@@ -533,6 +565,33 @@ fn pinned_hash_map<K: aya::Pod, V: aya::Pod>(
 ) -> io::Result<HashMap<MapData, K, V>> {
     let data = pinned_map_data(paths, name)?;
     HashMap::try_from(Map::HashMap(data)).map_err(|e| err(format!("pinned map {name}: {e}")))
+}
+
+/// The pinned engine translates pids into the PID namespace of the runtime
+/// that installed it. A runtime in another namespace would seed pids the
+/// engine never sees, so it is refused with both namespaces named.
+fn check_pinned_pidns(paths: &PinnedEnginePaths) -> io::Result<()> {
+    let ours = runtime_pidns_ino();
+    let engine = match pinned_map_data(paths, "ts_pidns") {
+        Ok(data) => {
+            let map: Array<MapData, PidNsCfg> = Array::try_from(Map::Array(data))
+                .map_err(|e| err(format!("pinned map ts_pidns: {e}")))?;
+            map.get(&0, 0)
+                .map_err(|e| err(format!("pinned map ts_pidns[0]: {e}")))?
+                .ino
+        }
+        // Engines pinned before ts_pidns existed always use raw pids.
+        Err(_) => 0,
+    };
+    if engine != ours {
+        return Err(err(format!(
+            "the pinned ActPlane engine at {} was installed from {}, but this runtime runs in {}; pids would not match, so no rule would fire. Run ActPlane from the same PID namespace, or remove the pinned engine and start again from this one",
+            paths.root.display(),
+            describe_pidns(engine),
+            describe_pidns(ours)
+        )));
+    }
+    Ok(())
 }
 
 fn pinned_engine_present(paths: &PinnedEnginePaths) -> io::Result<bool> {
@@ -1634,6 +1693,7 @@ impl PinnedEngine {
         }
         let paths = PinnedEnginePaths::from_env();
         if pinned_engine_present(&paths)? {
+            check_pinned_pidns(&paths)?;
             return Ok(Self { paths });
         }
 
@@ -1655,6 +1715,7 @@ impl PinnedEngine {
             }
             Err(e) => {
                 if pinned_engine_present(&paths)? {
+                    check_pinned_pidns(&paths)?;
                     Ok(Self { paths })
                 } else {
                     Err(e)
@@ -1947,6 +2008,22 @@ impl Loader {
                     .map_err(|e| err(format!("ts_counts[{i}]: {e}")))?;
             }
         }
+        // Translate pids into this runtime's PID namespace (bpf/pidns.bpf.h).
+        // The legacy object has no tp_btf fork hook and keeps raw pids.
+        if !legacy {
+            let mut pidns: Array<_, PidNsCfg> = Array::try_from(
+                bpf.map_mut("ts_pidns")
+                    .ok_or_else(|| err("map ts_pidns missing"))?,
+            )
+            .map_err(|e| err(format!("ts_pidns: {e}")))?;
+            let cfg = PidNsCfg {
+                ino: runtime_pidns_ino(),
+                level_plus_one: 0,
+            };
+            pidns
+                .set(0, &cfg, 0)
+                .map_err(|e| err(format!("ts_pidns[0]: {e}")))?;
+        }
         let has_recv = hook_budget.has_recv();
         let has_block_exec = hook_budget.features & FEAT_BLOCK_EXEC != 0;
         let has_block_file = hook_budget.features & FEAT_BLOCK_FILE != 0;
@@ -1982,6 +2059,25 @@ impl Loader {
                     ))
                 })?;
                 pending_links.push((spec.name.to_string(), fd_link));
+            }
+        }
+        if !legacy {
+            let name = "handle_fork_ns";
+            let btf = Btf::from_sys_fs().map_err(|e| err(format!("btf: {e}")))?;
+            let p: &mut BtfTracePoint = bpf
+                .program_mut(name)
+                .ok_or_else(|| err(format!("program {name} missing")))?
+                .try_into()
+                .map_err(|e| err(format!("{name} not a tp_btf program: {e}")))?;
+            p.load("sched_process_fork", &btf)
+                .map_err(|e| err(format!("{name}.load: {e}")))?;
+            let link_id = p.attach().map_err(|e| err(format!("{name}.attach: {e}")))?;
+            if pin_paths.is_some() {
+                let link = p
+                    .take_link(link_id)
+                    .map_err(|e| err(format!("{name}.take_link: {e}")))?;
+                let fd_link: FdLink = link.into();
+                pending_links.push((name.to_string(), fd_link));
             }
         }
         if enforce {
@@ -2042,6 +2138,24 @@ impl Loader {
 
     pub fn enforce_mode(&self) -> bool {
         self.enforce
+    }
+
+    /// Point the engine at another PID namespace, as if this runtime ran in it.
+    #[cfg(test)]
+    fn set_pidns_for_test(&mut self, ino: u32) -> io::Result<()> {
+        let mut pidns: Array<_, PidNsCfg> = Array::try_from(
+            self.bpf
+                .map_mut("ts_pidns")
+                .ok_or_else(|| err("map ts_pidns missing"))?,
+        )
+        .map_err(|e| err(format!("ts_pidns: {e}")))?;
+        let cfg = PidNsCfg {
+            ino,
+            level_plus_one: 0,
+        };
+        pidns
+            .set(0, &cfg, 0)
+            .map_err(|e| err(format!("ts_pidns[0]: {e}")))
     }
 
     /// Mark a loader/control process as protected from subjects that are
@@ -2316,6 +2430,21 @@ impl CompatibilityLoader {
         label: u64,
     ) -> io::Result<Self> {
         let mut loader = Loader::load_legacy(config_blob)?;
+        // The legacy object has no pid translation in the kernel and keys its
+        // maps by initial-namespace pids, so translate the two pids it is given.
+        // Anything it follows later is found by fork inheritance.
+        let (control_pid, target_pid) = match runtime_pidns_ino() {
+            0 => (control_pid, target_pid),
+            ns => {
+                let pids = pid_iter::initial_pids(ns, &[control_pid, target_pid]).map_err(|e| {
+                    err(format!(
+                        "cannot map pids from {} to the initial namespace, so rules would not fire: {e}; run from the initial PID namespace or on Linux 6.1+",
+                        describe_pidns(ns)
+                    ))
+                })?;
+                (pids[0], pids[1])
+            }
+        };
         loader.protect_pid(control_pid)?;
         loader.seed_global_label(target_pid, label)?;
         Ok(Self(loader))
@@ -3892,6 +4021,197 @@ os.execv({hit:?}, [{hit:?}])
         );
 
         run.stop().expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn first_child(pid: u32) -> Option<u32> {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The legacy (5.10-6.0) engine has no translation in the kernel, so the
+    /// loader must translate namespace pids itself. That depends on which
+    /// namespace the runtime reads from, so the test runs inside a real one: it
+    /// re-runs itself under `unshare --pid`.
+    #[test]
+    #[ignore = "requires root/CAP_BPF, unshare(1), and loads live eBPF programs"]
+    fn legacy_pid_namespace_kill_smoke() {
+        const INNER: &str = "ACTPLANE_LEGACY_PIDNS_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let status = std::process::Command::new("unshare")
+                .args(["--pid", "--fork", "--mount-proc", "--"])
+                .arg(std::env::current_exe().expect("test binary"))
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("tests::legacy_pid_namespace_kill_smoke")
+                .env(INNER, "1")
+                .status()
+                .expect("run test under unshare");
+            assert!(status.success(), "test failed inside the PID namespace");
+            return;
+        }
+
+        let _guard = live_bpf_test_guard();
+        // `run` on these kernels loads the default hook profile. The guard's
+        // "full" profile adds hooks the 5.15 verifier rejects, which is not
+        // what this test is about.
+        std::env::remove_var("ACTPLANE_HOOK_PROFILE");
+        assert_ne!(
+            runtime_pidns_ino(),
+            0,
+            "test must run in a non-initial PID namespace"
+        );
+        let tmp =
+            std::env::temp_dir().join(format!("actplane-legacy-pidns-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hit_path = tmp.join("aplegacykill");
+        std::fs::copy("/bin/true", &hit_path).expect("copy /bin/true");
+        let hit = hit_path.to_string_lossy().to_string();
+
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_EXEC;
+        cfg.rules[0].m = 0; // TAINT_MATCH_EXACT
+        cfg.rules[0].effect = EFFECT_KILL;
+        cfg.rules[0].rule_id = 0;
+        set_cstr(&mut cfg.rules[0].target, "aplegacykill");
+        let policy = config_blob(&cfg);
+
+        // The child forks and execs the matching binary, so this also checks
+        // that the seeded label is inherited. `$?` is 137 when it was killed.
+        let mut target = spawn_stopped_shell(&format!("{hit}; exit $?"));
+        wait_until_stopped(&target);
+        let ns_pid = target.id() as i32;
+        assert!(
+            ns_pid < 1000,
+            "pid {ns_pid} should be the namespace's own pid"
+        );
+
+        let mut loader = CompatibilityLoader::load(&policy, std::process::id() as i32, ns_pid, 1)
+            .expect("load legacy engine with namespace pids");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(unsafe { libc::kill(ns_pid, libc::SIGCONT) }, 0, "resume");
+        let status = match wait_child_timeout(&mut target, std::time::Duration::from_secs(3)) {
+            Some(status) => status,
+            None => {
+                let _ = target.kill();
+                let _ = target.wait();
+                panic!("kill rule did not fire for a process in a PID namespace");
+            }
+        };
+        assert_eq!(status.code(), Some(137), "child status {status:?}");
+        let v = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("kill violation");
+        assert_eq!(v.effect, EFFECT_KILL as u32);
+        assert!(v.killed, "kill violation did not set killed=true: {v:?}");
+        assert!(
+            v.target.ends_with("aplegacykill"),
+            "target was {}",
+            v.target
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF, unshare(1), and loads live eBPF programs"]
+    fn pid_namespace_target_matches_exec_rule_smoke() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-pidns-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hit_path = tmp.join("appidnshit");
+        std::fs::copy("/bin/true", &hit_path).expect("copy /bin/true");
+        let hit = hit_path.to_string_lossy().to_string();
+
+        // The namespace's pid 1 ignores its own SIGSTOP, so the stopped target
+        // is a second shell; it forks and execs the matching binary.
+        let mut unshare = std::process::Command::new("unshare")
+            .args(["--pid", "--fork", "--", "/bin/sh", "-c"])
+            .arg(format!("/bin/sh -c 'kill -STOP $$; {hit}; true'; true"))
+            .spawn()
+            .expect("spawn unshare");
+        let mut target = None;
+        for _ in 0..200 {
+            target = first_child(unshare.id()).and_then(first_child);
+            if target.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let target = target.expect("stopped shell inside the PID namespace");
+        let ns_ino = std::fs::metadata(format!("/proc/{target}/ns/pid"))
+            .expect("target pid namespace")
+            .ino() as u32;
+        let status = std::fs::read_to_string(format!("/proc/{target}/status")).expect("status");
+        let ns_pid: i32 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|p| p.parse().ok())
+            .expect("NSpid");
+        assert_ne!(
+            ns_pid, target as i32,
+            "target should be in a nested PID namespace"
+        );
+
+        let policy = notify_exec_config_blob("appidnshit");
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .set_pidns_for_test(ns_ino)
+            .expect("set pid namespace");
+        loader
+            .seed_label(ns_pid, 1)
+            .expect("seed namespaced target");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let rc = unsafe { libc::kill(target as i32, libc::SIGCONT) };
+        assert_eq!(rc, 0, "resume namespaced target");
+        let v = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("exec rule should fire for a child of a seeded namespaced pid");
+        assert!(v.target.ends_with("appidnshit"), "target was {}", v.target);
+        assert!(
+            v.pid > 0 && v.pid < 100,
+            "pid {} should be the namespace's own pid",
+            v.pid
+        );
+        assert_eq!(v.ppid, ns_pid, "ppid should be the seeded namespaced shell");
+
+        assert!(unshare.wait().expect("wait unshare").success());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

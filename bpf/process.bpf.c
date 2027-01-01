@@ -1077,12 +1077,14 @@ static __always_inline void emit_violation(pid_t pid, unsigned int rule_id,
 					   unsigned int effect)
 {
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct task_struct *parent;
 	struct event *v = bpf_ringbuf_reserve(&rb, sizeof(*v), 0);
 	if (!v)
 		return;
 	v->type = EVENT_TYPE_TAINT_VIOLATION;
 	v->pid = pid;
-	v->ppid = BPF_CORE_READ(task, real_parent, tgid);
+	parent = BPF_CORE_READ(task, real_parent);
+	v->ppid = te_task_tgid(parent);
 	v->blocked = blocked;
 	v->killed = killed;
 	v->effect = effect;
@@ -1976,7 +1978,7 @@ static __always_inline int te_handle_file(__u32 ref_kind, const void *a,
 		return 0;
 	if (!scratch)
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	__builtin_memset(scratch, 0, sizeof(*scratch));
@@ -2006,7 +2008,7 @@ static __always_inline int te_stash_rename_user_paths(const void *old_path,
 
 	if (mode == TE_MODE_BLOCK && !enforce_mode)
 		return 0;
-	pid = tid >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	if (scratch) {
@@ -2034,7 +2036,7 @@ static __always_inline int te_stash_rename_user_paths(const void *old_path,
 static __noinline int te_handle_rename_exit(long ret, __u32 mode)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct rename_pend *p = bpf_map_lookup_elem(&ts_renamepend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 	int rc = 0;
@@ -2103,7 +2105,7 @@ static __noinline int te_handle_rename_exit(long ret, __u32 mode)
 static __noinline int te_handle_rename_flow_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct rename_pend *p = bpf_map_lookup_elem(&ts_renamepend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 
@@ -2167,7 +2169,7 @@ static __always_inline int te_handle_file_permission(struct file *file,
 		return 0;
 	if (!scratch)
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	__builtin_memset(scratch, 0, sizeof(*scratch));
@@ -2196,7 +2198,7 @@ static __always_inline int te_handle_net(__u32 ref_kind, const void *a,
 		return 0;
 	if (!(access & (TE_ACCESS_CONNECT | TE_ACCESS_RECV)))
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	if (ref_kind == TE_REF_SOCKET) {
@@ -2225,7 +2227,7 @@ static __always_inline int te_handle_net_ip(__u32 ip, __u32 access, __u32 mode)
 		return 0;
 	if (!ip || !(access & (TE_ACCESS_CONNECT | TE_ACCESS_RECV)))
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 
@@ -2246,7 +2248,7 @@ static __always_inline int te_handle_fd_event(int fd, __u32 access, __u32 mode)
 		return 0;
 	if (!access)
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	struct fd_ref *ref = te_lookup_fd(pid, fd);
@@ -2264,7 +2266,7 @@ static __always_inline int te_handle_channel(int fd, __u32 access, __u32 mode)
 		return 0;
 	if (!scratch)
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	__builtin_memset(scratch, 0, sizeof(*scratch));
@@ -2413,7 +2415,7 @@ static __always_inline int te_handle_exec(__u32 ref_kind, const void *a,
 
 	if (mode == TE_MODE_BLOCK && !enforce_mode)
 		return 0;
-	pid = bpf_get_current_pid_tgid() >> 32;
+	pid = te_cur_tgid();
 	if (!te_pid_active(pid))
 		return 0;
 	if (ref_kind == TE_REF_BPRM) {
@@ -2557,14 +2559,14 @@ int BPF_PROG(enforce_socket_recvmsg, struct socket *sock, struct msghdr *msg,
 
 static __always_inline int te_protect_control_pid(struct task_struct *target)
 {
-	pid_t caller = bpf_get_current_pid_tgid() >> 32;
+	pid_t caller = te_cur_tgid();
 	pid_t target_tgid;
 
 	if (!te_pid_active(caller))
 		return 0;
 	if (!target)
 		return 0;
-	target_tgid = BPF_CORE_READ(target, tgid);
+	target_tgid = te_task_tgid(target);
 	if (target_tgid <= 0 || target_tgid == caller)
 		return 0;
 	if (!te_pid_protected(target_tgid))
@@ -2595,7 +2597,7 @@ SEC("lsm/bpf")
 int BPF_PROG(enforce_bpf_syscall, int cmd, union bpf_attr *attr,
 	     unsigned int size, bool privileged)
 {
-	pid_t caller = bpf_get_current_pid_tgid() >> 32;
+	pid_t caller = te_cur_tgid();
 
 	(void)attr;
 	(void)size;
@@ -2623,17 +2625,41 @@ int BPF_PROG(enforce_bpf_syscall, int cmd, union bpf_attr *attr,
 SEC("tp/sched/sched_process_fork")
 int handle_fork(struct trace_event_raw_sched_process_fork *ctx)
 {
-	pid_t parent_tgid = bpf_get_current_pid_tgid() >> 32;
+	pid_t parent_tgid;
 
+	/* ctx->child_pid is an initial-namespace pid; handle_fork_ns covers a
+	 * runtime in another PID namespace. */
+	if (te_pidns())
+		return 0;
+	parent_tgid = te_cur_tgid();
 	te_fork(parent_tgid, ctx->child_pid);
 	te_copy_fork_fds(parent_tgid, ctx->child_pid);
 	return 0;
 }
 
+#ifndef ACTPLANE_LEGACY_KERNEL
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(handle_fork_ns, struct task_struct *parent, struct task_struct *child)
+{
+	pid_t parent_tgid, child_pid;
+
+	(void)parent;
+	if (!te_pidns())
+		return 0;
+	parent_tgid = te_cur_tgid();
+	child_pid = te_task_pid(child);
+	if (!parent_tgid || !child_pid)
+		return 0;
+	te_fork(parent_tgid, child_pid);
+	te_copy_fork_fds(parent_tgid, child_pid);
+	return 0;
+}
+#endif
+
 SEC("tp/sched/sched_process_exec")
 int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 {
-	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	pid_t pid = te_cur_tgid();
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	struct exec_scratch *scratch = exec_scratch_buf();
 	unsigned fname_off;
@@ -2670,7 +2696,7 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 SEC("tp/sched/sched_process_exec")
 int handle_exec_args(struct trace_event_raw_sched_process_exec *ctx)
 {
-	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	pid_t pid = te_cur_tgid();
 #ifndef ACTPLANE_LEGACY_KERNEL
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 #endif
@@ -2759,12 +2785,15 @@ SEC("tp/sched/sched_process_exit")
 int handle_exit(struct trace_event_raw_sched_process_template *ctx)
 {
 	u64 id = bpf_get_current_pid_tgid();
-	pid_t pid = id >> 32;
+	pid_t pid;
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	int exit_code = BPF_CORE_READ(task, exit_code);
 
 	(void)ctx;
-	if (pid != (u32)id)
+	if ((u32)(id >> 32) != (u32)id)
+		return 0;
+	pid = te_cur_tgid();
+	if (!pid)
 		return 0;
 	te_exit(pid, exit_code);
 	te_delete_mmaps(pid);
@@ -2780,7 +2809,7 @@ static __always_inline int stash_open(const void *path_ptr, unsigned int flags,
 				      __u32 remember_fd)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct open_pend p = {
 		.path_ptr = (__u64)path_ptr,
 		.flags = flags,
@@ -2796,7 +2825,7 @@ static __always_inline int stash_open(const void *path_ptr, unsigned int flags,
 static __noinline int handle_open_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct open_pend *p = bpf_map_lookup_elem(&ts_openpend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 
@@ -2859,7 +2888,7 @@ static __noinline int handle_open_exit(long ret)
 static __always_inline int stash_pipe(const void *fds_ptr)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct pipe_pend p = { .fds_ptr = (__u64)fds_ptr };
 
 	if (!te_pid_active(pid))
@@ -2871,7 +2900,7 @@ static __always_inline int stash_pipe(const void *fds_ptr)
 static __always_inline int handle_pipe_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct pipe_pend *p = bpf_map_lookup_elem(&ts_pipepend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 	int fds[2] = {};
@@ -2899,7 +2928,7 @@ static __always_inline int handle_pipe_exit(long ret)
 static __always_inline int stash_socketpair(const void *fds_ptr, int family)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct socketpair_pend p = { .fds_ptr = (__u64)fds_ptr };
 
 	if (family != AF_UNIX)
@@ -2913,7 +2942,7 @@ static __always_inline int stash_socketpair(const void *fds_ptr, int family)
 static __always_inline int handle_socketpair_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct socketpair_pend *p = bpf_map_lookup_elem(&ts_socketpairpend, &tid);
 	struct file_scratch *scratch = file_scratch_buf();
 	int fds[2] = {};
@@ -2941,7 +2970,7 @@ static __always_inline int handle_socketpair_exit(long ret)
 static __noinline int stash_unixsock(int fd, const void *sockaddr, int addrlen)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct unixsock_pend p = { .fd = fd };
 
 	if (!te_pid_active(pid))
@@ -2955,7 +2984,7 @@ static __noinline int stash_unixsock(int fd, const void *sockaddr, int addrlen)
 static __always_inline int handle_unixsock_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct unixsock_pend *p = bpf_map_lookup_elem(&ts_unixsockpend, &tid);
 
 	if (!p)
@@ -2969,7 +2998,7 @@ static __always_inline int handle_unixsock_exit(long ret)
 static __always_inline int stash_accept(int fd)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct accept_pend p = { .fd = fd };
 
 	if (!te_pid_active(pid))
@@ -2981,7 +3010,7 @@ static __always_inline int stash_accept(int fd)
 static __always_inline int handle_accept_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct accept_pend *p = bpf_map_lookup_elem(&ts_acceptpend, &tid);
 
 	if (p && ret >= 0 && te_pid_active(pid)) {
@@ -3288,7 +3317,7 @@ int trace_renameat2_exit_flow(struct trace_event_raw_sys_exit *ctx)
 static __always_inline int stash_connect(int fd, const void *sockaddr)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct connect_pend p = { .fd = fd };
 
 	if (!te_pid_active(pid))
@@ -3302,7 +3331,7 @@ static __always_inline int stash_connect(int fd, const void *sockaddr)
 static __always_inline int handle_connect_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct connect_pend *p = bpf_map_lookup_elem(&ts_connectpend, &tid);
 
 	if (p && ret == 0 && te_pid_active(pid))
@@ -3332,7 +3361,7 @@ static __always_inline int stash_io(int fd, __u32 access, const void *addr_ptr,
 				    __u32 addr_kind, int addr_len)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct io_pend p = {
 		.fd = fd,
 		.access = access,
@@ -3476,7 +3505,7 @@ static __noinline void te_handle_scm_rights(pid_t pid, __u64 msg_ptr)
 static __always_inline int handle_io_exit_read(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct io_pend *p = bpf_map_lookup_elem(&ts_iopend, &tid);
 
 	if (!p)
@@ -3506,7 +3535,7 @@ static __always_inline int handle_io_exit_read(long ret)
 static __always_inline int handle_io_exit_write(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct io_pend *p = bpf_map_lookup_elem(&ts_iopend, &tid);
 
 	if (!p)
@@ -3534,7 +3563,7 @@ static __always_inline int handle_io_exit_write(long ret)
 static __always_inline int handle_io_exit_addr(long ret, __u32 access)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct io_pend *p = bpf_map_lookup_elem(&ts_iopend, &tid);
 
 	if (!p)
@@ -3603,7 +3632,7 @@ static __always_inline int handle_mmap_enter(int fd, unsigned long prot,
 					     unsigned long flags, __u64 len)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mmap_pend p = {
 		.fd = fd,
 		.len = len,
@@ -3620,7 +3649,7 @@ static __always_inline int handle_mmap_enter(int fd, unsigned long prot,
 static __always_inline int handle_mmap_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mmap_pend *p = bpf_map_lookup_elem(&ts_mmappend, &tid);
 
 	if (!p)
@@ -3652,7 +3681,7 @@ static __always_inline int handle_mprotect_enter(__u64 start, __u64 len,
 						 unsigned long prot)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mprotect_pend p = {
 		.start = start,
 		.len = len,
@@ -3668,7 +3697,7 @@ static __always_inline int handle_mprotect_enter(__u64 start, __u64 len,
 static __always_inline int handle_mprotect_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mprotect_pend *p = bpf_map_lookup_elem(&ts_mprotectpend, &tid);
 
 	if (!p)
@@ -3683,7 +3712,7 @@ static __always_inline int handle_mremap_enter(__u64 old_addr, __u64 old_size,
 					       __u64 new_size)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mremap_pend p = {
 		.old_addr = old_addr,
 		.old_size = old_size,
@@ -3699,7 +3728,7 @@ static __always_inline int handle_mremap_enter(__u64 old_addr, __u64 old_size,
 static __always_inline int handle_mremap_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mremap_pend *p = bpf_map_lookup_elem(&ts_mremappend, &tid);
 
 	if (!p)
@@ -3714,7 +3743,7 @@ static __always_inline int handle_mremap_exit(long ret)
 static __always_inline int handle_munmap_enter(__u64 start, __u64 len)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mprotect_pend p = {
 		.start = start,
 		.len = len,
@@ -3730,7 +3759,7 @@ static __always_inline int handle_munmap_enter(__u64 start, __u64 len)
 static __always_inline int handle_munmap_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct mprotect_pend *p = bpf_map_lookup_elem(&ts_mprotectpend, &tid);
 
 	if (!p)
@@ -3746,7 +3775,7 @@ static __always_inline int handle_io_enter_addr(int fd, __u32 access,
 						__u32 addr_kind,
 						int addr_len)
 {
-	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	pid_t pid = te_cur_tgid();
 	int rc = 0;
 
 	if (te_pid_active(pid) && !te_lookup_fd(pid, fd))
@@ -3896,7 +3925,7 @@ int trace_recvmsg_exit(struct trace_event_raw_sys_exit *ctx)
 static __always_inline int stash_dup(int oldfd)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct dup_pend p = { .oldfd = oldfd };
 
 	if (!te_pid_active(pid))
@@ -3908,7 +3937,7 @@ static __always_inline int stash_dup(int oldfd)
 static __always_inline int handle_dup_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct dup_pend *p = bpf_map_lookup_elem(&ts_duppend, &tid);
 
 	if (p && ret >= 0 && te_pid_active(pid)) {
@@ -3925,7 +3954,7 @@ static __always_inline int handle_dup_exit(long ret)
 SEC("tp/syscalls/sys_enter_close")
 int trace_close(struct trace_event_raw_sys_enter *ctx)
 {
-	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	pid_t pid = te_cur_tgid();
 	if (te_pid_active(pid))
 		te_delete_fd(pid, (int)ctx->args[0]);
 	return 0;
@@ -3985,7 +4014,7 @@ int trace_fcntl_exit(struct trace_event_raw_sys_exit *ctx)
 static __always_inline int stash_fd_copy(int out_fd, int in_fd)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct fd_copy_pend p = {
 		.out_fd = out_fd,
 		.in_fd = in_fd,
@@ -4000,7 +4029,7 @@ static __always_inline int stash_fd_copy(int out_fd, int in_fd)
 static __always_inline int handle_fd_copy_exit(long ret)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
-	pid_t pid = tid >> 32;
+	pid_t pid = te_cur_tgid();
 	struct fd_copy_pend *p = bpf_map_lookup_elem(&ts_fdcopypend, &tid);
 
 	if (!p)
