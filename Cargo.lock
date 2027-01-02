@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actplane"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "actplane-ifc-compiler",
  "actplane-runtime",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "actplane-ifc-compiler"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "actplane-runtime"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "actplane-ifc-compiler",
  "ebpf-ifc-engine",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "actplane-sandbox"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "actplane-ifc-compiler",
  "landlock",
@@ -350,7 +350,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ebpf-ifc-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aya",
  "libbpf-sys",
