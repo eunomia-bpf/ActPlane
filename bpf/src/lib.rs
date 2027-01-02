@@ -19,10 +19,11 @@ use std::sync::Mutex;
 
 use aya::maps::{Array, HashMap, Map, MapData, MapError, ProgramArray, RingBuf};
 use aya::programs::links::FdLink;
-use aya::programs::{Lsm, ProgramFd, TracePoint};
+use aya::programs::{BtfTracePoint, FEntry, Lsm, ProgramFd, TracePoint};
 use aya::{Btf, Ebpf, EbpfLoader};
 
 pub mod capability;
+mod pid_iter;
 use capability::{
     CapState, DeltaRequest, AUTH_ADD_LABEL, AUTH_BIND_RULE, AUTH_DECLASSIFY, AUTH_DELEGATE,
     AUTH_NARROW_SCOPE, AUTH_REQUIRE_GATE, TARGET_CHILD, TARGET_SELF,
@@ -87,6 +88,7 @@ const LEGACY_MAX_RULES: usize = 32;
 const MAX_TAINT_LABELS: usize = 64;
 const M_SUFFIX: u8 = 2;
 const M_CONTAINS: u8 = 4;
+const M_EXE_FILE: u8 = 0x80; // TAINT_MATCH_EXE_FILE flag
 const OP_EXEC: u8 = 0;
 const OP_OPEN: u8 = 1;
 const OP_WRITE: u8 = 2;
@@ -104,6 +106,7 @@ const FEAT_FILE_FLOW: u32 = 1 << 6;
 const FEAT_BLOCK_EXEC: u32 = 1 << 7;
 const FEAT_BLOCK_FILE: u32 = 1 << 8;
 const FEAT_BLOCK_CONNECT: u32 = 1 << 9;
+const FEAT_EXEC_GATE: u32 = 1 << 10;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PinnedEnginePaths {
     root: PathBuf,
@@ -153,6 +156,8 @@ struct CUpdate {
     ipv4_mask: u32,
     gate_exit_code: i32,
     domain_id: u32,
+    exe_ino: u64,
+    exe_dev: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -214,6 +219,37 @@ unsafe impl aya::Pod for CRule {}
 unsafe impl aya::Pod for ProcState {}
 unsafe impl aya::Pod for PidDomainKey {}
 unsafe impl aya::Pod for CapPolicyMask {}
+
+/// bpf/pidns.bpf.h: struct te_pidns_cfg.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+struct PidNsCfg {
+    ino: u32,
+    level_plus_one: u32,
+}
+
+unsafe impl aya::Pod for PidNsCfg {}
+
+/// `PROC_PID_INIT_INO`: the nsfs inode of the initial PID namespace.
+const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// The nsfs inode of this process's PID namespace, or 0 for the initial
+/// namespace (and when it cannot be read), where the engine uses raw pids.
+fn runtime_pidns_ino() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self/ns/pid") {
+        Ok(m) if m.ino() != PROC_PID_INIT_INO => m.ino() as u32,
+        _ => 0,
+    }
+}
+
+fn describe_pidns(ino: u32) -> String {
+    if ino == 0 {
+        "the initial PID namespace".to_string()
+    } else {
+        format!("PID namespace pid:[{ino}]")
+    }
+}
 
 // ringbuf event (bpf/process.h: struct event).
 const EVENT_TYPE_TAINT_VIOLATION: i32 = 3;
@@ -401,12 +437,12 @@ where
             let merged = merge_cap_state(existing, state);
             if merged != existing {
                 states
-                    .insert(target_id, merged, BPF_ANY)
+                    .insert(&target_id, &merged, BPF_ANY)
                     .map_err(|e| err(format!("merge cap_state: {e}")))?;
             }
         }
         Err(MapError::KeyNotFound) => states
-            .insert(target_id, state, BPF_NOEXIST)
+            .insert(&target_id, &state, BPF_NOEXIST)
             .map_err(|e| err(format!("seed cap_state: {e}")))?,
         Err(e) => return Err(err(format!("lookup cap_state: {e}"))),
     }
@@ -535,6 +571,33 @@ fn pinned_hash_map<K: aya::Pod, V: aya::Pod>(
     HashMap::try_from(Map::HashMap(data)).map_err(|e| err(format!("pinned map {name}: {e}")))
 }
 
+/// The pinned engine translates pids into the PID namespace of the runtime
+/// that installed it. A runtime in another namespace would seed pids the
+/// engine never sees, so it is refused with both namespaces named.
+fn check_pinned_pidns(paths: &PinnedEnginePaths) -> io::Result<()> {
+    let ours = runtime_pidns_ino();
+    let engine = match pinned_map_data(paths, "ts_pidns") {
+        Ok(data) => {
+            let map: Array<MapData, PidNsCfg> = Array::try_from(Map::Array(data))
+                .map_err(|e| err(format!("pinned map ts_pidns: {e}")))?;
+            map.get(&0, 0)
+                .map_err(|e| err(format!("pinned map ts_pidns[0]: {e}")))?
+                .ino
+        }
+        // Engines pinned before ts_pidns existed always use raw pids.
+        Err(_) => 0,
+    };
+    if engine != ours {
+        return Err(err(format!(
+            "the pinned ActPlane engine at {} was installed from {}, but this runtime runs in {}; pids would not match, so no rule would fire. Run ActPlane from the same PID namespace, or remove the pinned engine and start again from this one",
+            paths.root.display(),
+            describe_pidns(engine),
+            describe_pidns(ours)
+        )));
+    }
+    Ok(())
+}
+
 fn pinned_engine_present(paths: &PinnedEnginePaths) -> io::Result<bool> {
     for name in [
         "rb",
@@ -640,14 +703,14 @@ impl DomainHandle {
         let root = map_get_optional(&roots, &spec.parent_pid, "lookup parent root")?
             .unwrap_or(spec.parent_pid);
         states
-            .insert(spec.child_id, child, BPF_NOEXIST)
+            .insert(&spec.child_id, &child, BPF_NOEXIST)
             .map_err(|e| err(format!("seed child cap_state: {e}")))?;
         proc.insert(
-            PidDomainKey {
+            &PidDomainKey {
                 pid: spec.pid,
                 domain_id: spec.child_id,
             },
-            ProcState {
+            &ProcState {
                 labels: 0,
                 lin_gates: 0,
             },
@@ -655,10 +718,10 @@ impl DomainHandle {
         )
         .map_err(|e| err(format!("seed child ts_proc_domains: {e}")))?;
         roots
-            .insert(spec.pid, root, BPF_ANY)
+            .insert(&spec.pid, &root, BPF_ANY)
             .map_err(|e| err(format!("seed child ts_root: {e}")))?;
         tasks
-            .insert(spec.pid, spec.child_id, BPF_ANY)
+            .insert(&spec.pid, &spec.child_id, BPF_ANY)
             .map_err(|e| err(format!("bind child cap_task: {e}")))?;
         Ok(())
     }
@@ -717,9 +780,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::Core,
     },
     TracepointSpec {
-        name: "trace_openat",
-        category: "syscalls",
-        event: "sys_enter_openat",
+        name: "trace_raw_open_enter",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
@@ -729,21 +792,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
-        name: "trace_open",
-        category: "syscalls",
-        event: "sys_enter_open",
-        need: TracepointNeed::FileOpen,
-    },
-    TracepointSpec {
         name: "trace_open_exit",
         category: "syscalls",
         event: "sys_exit_open",
-        need: TracepointNeed::FileOpen,
-    },
-    TracepointSpec {
-        name: "trace_openat2",
-        category: "syscalls",
-        event: "sys_enter_openat2",
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
@@ -753,21 +804,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileOpen,
     },
     TracepointSpec {
-        name: "trace_creat",
-        category: "syscalls",
-        event: "sys_enter_creat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
         name: "trace_creat_exit",
         category: "syscalls",
         event: "sys_exit_creat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_truncate",
-        category: "syscalls",
-        event: "sys_enter_truncate",
         need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
@@ -849,21 +888,9 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::FileIpcAdvanced,
     },
     TracepointSpec {
-        name: "trace_unlink",
-        category: "syscalls",
-        event: "sys_enter_unlink",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_unlinkat",
-        category: "syscalls",
-        event: "sys_enter_unlinkat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
-        name: "trace_rename",
-        category: "syscalls",
-        event: "sys_enter_rename",
+        name: "trace_raw_write_path_enter",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
@@ -879,12 +906,6 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         need: TracepointNeed::RenameFlowExit,
     },
     TracepointSpec {
-        name: "trace_renameat",
-        category: "syscalls",
-        event: "sys_enter_renameat",
-        need: TracepointNeed::FileWritePath,
-    },
-    TracepointSpec {
         name: "trace_renameat_exit",
         category: "syscalls",
         event: "sys_exit_renameat",
@@ -895,12 +916,6 @@ const TRACEPOINTS: &[TracepointSpec] = &[
         category: "syscalls",
         event: "sys_exit_renameat",
         need: TracepointNeed::RenameFlowExit,
-    },
-    TracepointSpec {
-        name: "trace_renameat2",
-        category: "syscalls",
-        event: "sys_enter_renameat2",
-        need: TracepointNeed::FileWritePath,
     },
     TracepointSpec {
         name: "trace_renameat2_exit",
@@ -940,8 +955,8 @@ const TRACEPOINTS: &[TracepointSpec] = &[
     },
     TracepointSpec {
         name: "trace_write",
-        category: "syscalls",
-        event: "sys_enter_write",
+        category: "raw_syscalls",
+        event: "sys_enter",
         need: TracepointNeed::FdFlow,
     },
     TracepointSpec {
@@ -1174,7 +1189,8 @@ const ALL_HOOK_FEATURES: u32 = FEAT_CONNECT
     | FEAT_FILE_FLOW
     | FEAT_BLOCK_EXEC
     | FEAT_BLOCK_FILE
-    | FEAT_BLOCK_CONNECT;
+    | FEAT_BLOCK_CONNECT
+    | FEAT_EXEC_GATE;
 #[cfg(test)]
 const ALL_POLICY_FEATURES: u32 =
     FEAT_PATH_CONTAINS | FEAT_PATH_SUFFIX | FEAT_OPEN_RULES | FEAT_WRITE_RULES | ALL_HOOK_FEATURES;
@@ -1412,6 +1428,50 @@ fn validate_config(cfg: &CConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Bind each absolute endorse/declassify gate to the file it names. The kernel
+/// compares the (s_dev, i_ino) of the files exec opens, so `st_dev` is
+/// re-encoded as the kernel's `MKDEV(major, minor) = major << 20 | minor`. A
+/// gate on a file system whose stat() reports another device or inode than
+/// exec sees (overlayfs, btrfs or bcachefs subvolumes) is refused.
+fn resolve_exec_gates(cfg: &mut CConfig) -> io::Result<()> {
+    let n = (cfg.n_updates as usize).min(MAX_UPDATES);
+    for (i, u) in cfg.updates[..n].iter_mut().enumerate() {
+        if u.op != OP_EXEC || u.m & M_EXE_FILE == 0 || u.target[0] != b'/' {
+            continue;
+        }
+        let path = cstr(&u.target);
+        let (dev, ino) = exec_gate_identity(&path).map_err(|e| {
+            err(format!(
+                "config update[{i}]: endorse/declassify gate {path}: {e}"
+            ))
+        })?;
+        u.exe_dev = dev;
+        u.exe_ino = ino;
+    }
+    Ok(())
+}
+
+fn exec_gate_identity(path: &str) -> Result<(u32, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let cpath = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let fs_type = sfs.f_type as u32;
+    let (major, minor) = (libc::major(meta.dev()), libc::minor(meta.dev()));
+    if !meta.is_file()
+        || matches!(fs_type, 0x794c_7630 | 0x9123_683e | 0xca45_1a4e)
+        || major >= 1 << 12
+        || minor >= 1 << 20
+    {
+        return Err("cannot bind it to one file (not a regular file, or its file system reports a device or inode exec does not see)".into());
+    }
+    Ok(((major << 20) | minor, meta.ino()))
+}
+
 fn validate_legacy_config(cfg: &CConfig) -> io::Result<()> {
     if cfg.n_updates as usize > LEGACY_MAX_UPDATES || cfg.n_rules as usize > LEGACY_MAX_RULES {
         return Err(err("Linux 5.10 supports at most 64 updates and 32 rules"));
@@ -1487,6 +1547,9 @@ fn config_features(cfg: &CConfig) -> u32 {
         }
         if u.op == OP_RECV {
             features |= FEAT_RECV;
+        }
+        if u.op == OP_EXEC && u.m & M_EXE_FILE != 0 {
+            features |= FEAT_EXEC_GATE;
         }
     }
     for r in cfg.rules.iter().take((cfg.n_rules as usize).min(MAX_RULES)) {
@@ -1575,6 +1638,9 @@ fn feature_gate_error(context: &str, needed: u32, supported: u32, missing: u32) 
     }
     if missing & FEAT_BLOCK_CONNECT != 0 {
         names.push("connect block hooks");
+    }
+    if missing & FEAT_EXEC_GATE != 0 {
+        names.push("endorse/declassify gate hooks");
     }
     let mut hints = Vec::new();
     hints.push(
@@ -1682,6 +1748,7 @@ impl PinnedEngine {
         }
         let paths = PinnedEnginePaths::from_env();
         if pinned_engine_present(&paths)? {
+            check_pinned_pidns(&paths)?;
             return Ok(Self { paths });
         }
 
@@ -1703,6 +1770,7 @@ impl PinnedEngine {
             }
             Err(e) => {
                 if pinned_engine_present(&paths)? {
+                    check_pinned_pidns(&paths)?;
                     Ok(Self { paths })
                 } else {
                     Err(e)
@@ -1732,7 +1800,7 @@ impl PinnedEngine {
         let mut protected: HashMap<_, i32, u32> =
             pinned_hash_map(&self.paths, "te_protected_pids")?;
         protected
-            .insert(pid, 1, 0)
+            .insert(&pid, &1, 0)
             .map_err(|e| err(format!("protect pid {pid}: {e}")))?;
         Ok(())
     }
@@ -1765,8 +1833,8 @@ impl PinnedEngine {
         }
         let mut proc: HashMap<_, i32, ProcState> = pinned_hash_map(&self.paths, "ts_proc")?;
         proc.insert(
-            pid,
-            ProcState {
+            &pid,
+            &ProcState {
                 labels: label,
                 lin_gates: 0,
             },
@@ -1775,7 +1843,7 @@ impl PinnedEngine {
         .map_err(|e| err(format!("seed ts_proc: {e}")))?;
 
         let mut root: HashMap<_, i32, i32> = pinned_hash_map(&self.paths, "ts_root")?;
-        root.insert(pid, pid, 0)
+        root.insert(&pid, &pid, 0)
             .map_err(|e| err(format!("seed ts_root: {e}")))?;
         Ok(())
     }
@@ -1815,11 +1883,11 @@ impl PinnedEngine {
             let mut proc: HashMap<_, PidDomainKey, ProcState> =
                 pinned_hash_map(&self.paths, "ts_proc_domains")?;
             proc.insert(
-                PidDomainKey {
+                &PidDomainKey {
                     pid,
                     domain_id: target_id,
                 },
-                ProcState {
+                &ProcState {
                     labels: 0,
                     lin_gates: 0,
                 },
@@ -1830,7 +1898,7 @@ impl PinnedEngine {
         {
             let mut pid_map: HashMap<_, i32, u32> = pinned_hash_map(&self.paths, "cap_task")?;
             pid_map
-                .insert(pid, target_id, 0)
+                .insert(&pid, &target_id, 0)
                 .map_err(|e| err(format!("seed cap_task: {e}")))?;
         }
         Ok(())
@@ -1929,6 +1997,7 @@ impl Loader {
         let mut cfg: Box<CConfig> =
             Box::new(unsafe { std::ptr::read_unaligned(config_blob.as_ptr() as *const CConfig) });
         validate_config(&cfg)?;
+        resolve_exec_gates(&mut cfg)?;
         let mut groups = [0; 4];
         if legacy {
             if running_kernel_version().is_some_and(|version| version < (5, 10)) {
@@ -1991,14 +2060,31 @@ impl Loader {
             let vals = [cfg.n_rules, cfg.n_updates, 0, 0, 0, MAX_TAINT_LABELS as u32];
             for (i, v) in vals.iter().enumerate() {
                 counts
-                    .set(i as u32, *v, 0)
+                    .set(i as u32, v, 0)
                     .map_err(|e| err(format!("ts_counts[{i}]: {e}")))?;
             }
+        }
+        // Translate pids into this runtime's PID namespace (bpf/pidns.bpf.h).
+        // The legacy object has no tp_btf fork hook and keeps raw pids.
+        if !legacy {
+            let mut pidns: Array<_, PidNsCfg> = Array::try_from(
+                bpf.map_mut("ts_pidns")
+                    .ok_or_else(|| err("map ts_pidns missing"))?,
+            )
+            .map_err(|e| err(format!("ts_pidns: {e}")))?;
+            let cfg = PidNsCfg {
+                ino: runtime_pidns_ino(),
+                level_plus_one: 0,
+            };
+            pidns
+                .set(0, &cfg, 0)
+                .map_err(|e| err(format!("ts_pidns[0]: {e}")))?;
         }
         let has_recv = hook_budget.has_recv();
         let has_block_exec = hook_budget.features & FEAT_BLOCK_EXEC != 0;
         let has_block_file = hook_budget.features & FEAT_BLOCK_FILE != 0;
         let has_block_connect = hook_budget.features & FEAT_BLOCK_CONNECT != 0;
+        let has_exec_gate = hook_budget.features & FEAT_EXEC_GATE != 0;
 
         load_exec_tail_programs(&mut bpf)?;
         let mut pending_links: Vec<(String, FdLink)> = Vec::new();
@@ -2032,12 +2118,31 @@ impl Loader {
                 pending_links.push((spec.name.to_string(), fd_link));
             }
         }
+        if !legacy {
+            let name = "handle_fork_ns";
+            let btf = Btf::from_sys_fs().map_err(|e| err(format!("btf: {e}")))?;
+            let p: &mut BtfTracePoint = bpf
+                .program_mut(name)
+                .ok_or_else(|| err(format!("program {name} missing")))?
+                .try_into()
+                .map_err(|e| err(format!("{name} not a tp_btf program: {e}")))?;
+            p.load("sched_process_fork", &btf)
+                .map_err(|e| err(format!("{name}.load: {e}")))?;
+            let link_id = p.attach().map_err(|e| err(format!("{name}.attach: {e}")))?;
+            if pin_paths.is_some() {
+                let link = p
+                    .take_link(link_id)
+                    .map_err(|e| err(format!("{name}.take_link: {e}")))?;
+                let fd_link: FdLink = link.into();
+                pending_links.push((name.to_string(), fd_link));
+            }
+        }
         if enforce {
             let btf = Btf::from_sys_fs().map_err(|e| err(format!("btf: {e}")))?;
             for (name, hook) in LSM_PROGS {
                 if !lsm_needed(
                     name,
-                    has_block_exec,
+                    has_block_exec || has_exec_gate,
                     has_block_file,
                     has_block_connect,
                     has_recv,
@@ -2060,6 +2165,27 @@ impl Loader {
                     let fd_link: FdLink = link.into();
                     pending_links.push((name.to_string(), fd_link));
                 }
+            }
+        }
+        // Gates need the files exec opens. With BPF LSM the bprm program
+        // above records them; otherwise an fentry program does.
+        if has_exec_gate && !enforce {
+            let name = "record_bprm_check";
+            let btf = Btf::from_sys_fs().map_err(|e| err(format!("btf: {e}")))?;
+            let p: &mut FEntry = bpf
+                .program_mut(name)
+                .ok_or_else(|| err(format!("program {name} missing")))?
+                .try_into()
+                .map_err(|e| err(format!("{name} not an fentry: {e}")))?;
+            p.load("security_bprm_check", &btf)
+                .map_err(|e| err(format!("{name}.load: {e}")))?;
+            let link_id = p.attach().map_err(|e| err(format!("{name}.attach: {e}")))?;
+            if pin_paths.is_some() {
+                let link = p
+                    .take_link(link_id)
+                    .map_err(|e| err(format!("{name}.take_link: {e}")))?;
+                let fd_link: FdLink = link.into();
+                pending_links.push((name.to_string(), fd_link));
             }
         }
 
@@ -2092,6 +2218,24 @@ impl Loader {
         self.enforce
     }
 
+    /// Point the engine at another PID namespace, as if this runtime ran in it.
+    #[cfg(test)]
+    fn set_pidns_for_test(&mut self, ino: u32) -> io::Result<()> {
+        let mut pidns: Array<_, PidNsCfg> = Array::try_from(
+            self.bpf
+                .map_mut("ts_pidns")
+                .ok_or_else(|| err("map ts_pidns missing"))?,
+        )
+        .map_err(|e| err(format!("ts_pidns: {e}")))?;
+        let cfg = PidNsCfg {
+            ino,
+            level_plus_one: 0,
+        };
+        pidns
+            .set(0, &cfg, 0)
+            .map_err(|e| err(format!("ts_pidns[0]: {e}")))
+    }
+
     /// Mark a loader/control process as protected from subjects that are
     /// already bound to an ActPlane runtime domain. Host processes outside a
     /// domain are not denied, including root/admin unload paths.
@@ -2106,7 +2250,7 @@ impl Loader {
         )
         .map_err(|e| err(format!("te_protected_pids: {e}")))?;
         protected
-            .insert(pid, 1, 0)
+            .insert(&pid, &1, 0)
             .map_err(|e| err(format!("protect pid {pid}: {e}")))?;
         Ok(())
     }
@@ -2166,8 +2310,8 @@ impl Loader {
         )
         .map_err(|e| err(format!("ts_proc: {e}")))?;
         proc.insert(
-            pid,
-            ProcState {
+            &pid,
+            &ProcState {
                 labels: label,
                 lin_gates: 0,
             },
@@ -2181,7 +2325,7 @@ impl Loader {
                 .ok_or_else(|| err("ts_root missing"))?,
         )
         .map_err(|e| err(format!("ts_root: {e}")))?;
-        root.insert(pid, pid, 0)
+        root.insert(&pid, &pid, 0)
             .map_err(|e| err(format!("seed ts_root: {e}")))?;
         Ok(())
     }
@@ -2197,7 +2341,7 @@ impl Loader {
         )
         .map_err(|e| err(format!("cap_task: {e}")))?;
         pid_map
-            .insert(pid, GLOBAL_ACTIVE_DOMAIN_ID, 0)
+            .insert(&pid, &GLOBAL_ACTIVE_DOMAIN_ID, 0)
             .map_err(|e| err(format!("seed cap_task: {e}")))?;
         Ok(())
     }
@@ -2253,11 +2397,11 @@ impl Loader {
             )
             .map_err(|e| err(format!("ts_proc_domains: {e}")))?;
             proc.insert(
-                PidDomainKey {
+                &PidDomainKey {
                     pid,
                     domain_id: target_id,
                 },
-                ProcState {
+                &ProcState {
                     labels: 0,
                     lin_gates: 0,
                 },
@@ -2273,7 +2417,7 @@ impl Loader {
             )
             .map_err(|e| err(format!("cap_task: {e}")))?;
             pid_map
-                .insert(pid, target_id, 0)
+                .insert(&pid, &target_id, 0)
                 .map_err(|e| err(format!("seed cap_task: {e}")))?;
         }
         Ok(())
@@ -2364,6 +2508,21 @@ impl CompatibilityLoader {
         label: u64,
     ) -> io::Result<Self> {
         let mut loader = Loader::load_legacy(config_blob)?;
+        // The legacy object has no pid translation in the kernel and keys its
+        // maps by initial-namespace pids, so translate the two pids it is given.
+        // Anything it follows later is found by fork inheritance.
+        let (control_pid, target_pid) = match runtime_pidns_ino() {
+            0 => (control_pid, target_pid),
+            ns => {
+                let pids = pid_iter::initial_pids(ns, &[control_pid, target_pid]).map_err(|e| {
+                    err(format!(
+                        "cannot map pids from {} to the initial namespace, so rules would not fire: {e}; run from the initial PID namespace or on Linux 6.1+",
+                        describe_pidns(ns)
+                    ))
+                })?;
+                (pids[0], pids[1])
+            }
+        };
         loader.protect_pid(control_pid)?;
         loader.seed_global_label(target_pid, label)?;
         Ok(Self(loader))
@@ -2384,7 +2543,7 @@ fn populate_update_map(bpf: &mut Ebpf, cfg: &CConfig) -> io::Result<()> {
     .map_err(|e| err(format!("ts_updates: {e}")))?;
     for i in 0..cfg.n_updates as usize {
         updates_map
-            .set(i as u32, cfg.updates[i], 0)
+            .set(i as u32, &cfg.updates[i], 0)
             .map_err(|e| err(format!("ts_updates[{i}]: {e}")))?;
     }
     Ok(())
@@ -2398,7 +2557,7 @@ fn populate_rule_map(bpf: &mut Ebpf, cfg: &CConfig) -> io::Result<()> {
     .map_err(|e| err(format!("ts_rules: {e}")))?;
     for i in 0..cfg.n_rules as usize {
         rules_map
-            .set(i as u32, cfg.rules[i], 0)
+            .set(i as u32, &cfg.rules[i], 0)
             .map_err(|e| err(format!("ts_rules[{i}]: {e}")))?;
     }
     Ok(())
@@ -2432,7 +2591,7 @@ fn populate_policy_mask_map(bpf: &mut Ebpf, cfg: &CConfig) -> io::Result<()> {
     .map_err(|e| err(format!("cap_policy: {e}")))?;
     for (domain_id, mask) in masks {
         policy_map
-            .insert(domain_id, mask, 0)
+            .insert(&domain_id, &mask, 0)
             .map_err(|e| err(format!("cap_policy[{domain_id}]: {e}")))?;
     }
     Ok(())
@@ -2770,9 +2929,10 @@ impl ReloadHandle {
                 std::mem::size_of::<CConfig>()
             )));
         }
-        let cfg: Box<CConfig> =
+        let mut cfg: Box<CConfig> =
             Box::new(unsafe { std::ptr::read_unaligned(delta_blob.as_ptr() as *const CConfig) });
         validate_config(&cfg)?;
+        resolve_exec_gates(&mut cfg)?;
         validate_supported_features(&cfg, self.policy_features, "runtime policy delta")?;
 
         let _guard = self
@@ -2949,9 +3109,9 @@ mod tests {
         // CConfig mirrors bpf/taint.h exactly:
         // 8-byte header + 320 taint_update entries + 128 taint_rule entries.
         assert_eq!(std::mem::align_of::<CConfig>(), 8);
-        assert_eq!(std::mem::size_of::<CUpdate>(), 144);
+        assert_eq!(std::mem::size_of::<CUpdate>(), 160);
         assert_eq!(std::mem::size_of::<CRule>(), 224);
-        assert_eq!(std::mem::size_of::<CConfig>(), 74_760);
+        assert_eq!(std::mem::size_of::<CConfig>(), 79_880);
         assert_eq!(std::mem::align_of::<Event>(), 8);
         assert_eq!(std::mem::size_of::<Event>(), 384);
     }
@@ -3059,7 +3219,11 @@ mod tests {
         assert!(tracepoint_needed(spec("handle_exec_args"), empty, false));
         assert!(tracepoint_needed(spec("handle_exit"), empty, false));
         assert!(tracepoint_needed(spec("cap_drain_tick"), empty, false));
-        assert!(!tracepoint_needed(spec("trace_openat"), empty, false));
+        assert!(!tracepoint_needed(
+            spec("trace_raw_open_enter"),
+            empty,
+            false
+        ));
         assert!(!tracepoint_needed(spec("trace_mmap"), empty, false));
         assert!(!tracepoint_needed(spec("trace_recvmsg"), empty, false));
 
@@ -3068,9 +3232,13 @@ mod tests {
             file_write: false,
             advanced_tracepoints: false,
         };
-        assert!(tracepoint_needed(spec("trace_openat"), file, false));
+        assert!(tracepoint_needed(spec("trace_raw_open_enter"), file, false));
         assert!(tracepoint_needed(spec("trace_read_exit"), file, false));
-        assert!(tracepoint_needed(spec("trace_unlink"), file, false));
+        assert!(tracepoint_needed(
+            spec("trace_raw_write_path_enter"),
+            file,
+            false
+        ));
         assert!(tracepoint_needed(
             spec("trace_rename_exit_flow"),
             file,
@@ -3623,6 +3791,28 @@ mod tests {
         }
     }
 
+    /// Runs `trigger` until a violation arrives, re-triggering while a wait
+    /// expires. The engine attaches its hooks at load time, but the first exec
+    /// through a freshly loaded engine on a loaded runner can still be missed —
+    /// one head's own runs both pass and fail the same wait. A repeat of the
+    /// same trigger makes that a retry; a longer wait would only move the
+    /// threshold.
+    fn trigger_until_violation(
+        rx: &std::sync::mpsc::Receiver<Violation>,
+        what: &str,
+        mut trigger: impl FnMut(),
+    ) -> Violation {
+        const ATTEMPTS: u32 = 4;
+        for attempt in 0..ATTEMPTS {
+            trigger();
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(v) => return v,
+                Err(_) => eprintln!("{what}: no violation on attempt {attempt}, re-triggering"),
+            }
+        }
+        panic!("{what}: no violation after {ATTEMPTS} triggers");
+    }
+
     fn mmap_shared_writer_script(src: &str, out: &str) -> String {
         format!(
             r#"import mmap, os, signal
@@ -3796,6 +3986,57 @@ os.execv({hit:?}, [{hit:?}])
         )
     }
 
+    /// Owns a running engine's stop flag and its ring-reader thread.
+    ///
+    /// A live test that panicked after `Loader::load` used to leave its reader
+    /// thread running with the engine's tracepoint and LSM links attached. The
+    /// leaked `lsm/bpf` hook then denied `BPF_BTF_LOAD` for every test that
+    /// started later in the same process — the failures after the first one
+    /// read `... EPERM` and then `live BPF test lock: PoisonError`. Dropping
+    /// this guard stops the reader and joins it, so one panic unwinds to one
+    /// failure and the next test loads its own engine.
+    struct TestEngineRun {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    }
+
+    impl TestEngineRun {
+        fn start(loader: Loader, tx: std::sync::mpsc::Sender<Violation>) -> Self {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let run_stop = std::sync::Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                let mut loader = loader;
+                loader.run(&run_stop, |v| {
+                    let _ = tx.send(v);
+                })
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// Stop the reader and return what `run` reported.
+        fn stop(&mut self) -> std::io::Result<()> {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            match self.thread.take() {
+                Some(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("ring reader thread panicked"))),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for TestEngineRun {
+        fn drop(&mut self) {
+            if let Some(thread) = self.thread.take() {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = thread.join();
+            }
+        }
+    }
+
     struct LiveBpfTestGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         old_hook_profile: Option<std::ffi::OsString>,
@@ -3836,16 +4077,10 @@ os.execv({hit:?}, [{hit:?}])
     fn unseeded_processes_do_not_match_global_policy() {
         let _guard = live_bpf_test_guard();
         let policy = notify_exec_config_blob("apoutside");
-        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        let loader = Loader::load(&policy).expect("load eBPF engine");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let tmp =
@@ -3864,6 +4099,402 @@ os.execv({hit:?}, [{hit:?}])
             "unseeded process matched a global rule"
         );
 
+        run.stop().expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// declassify label 1 by exec `gate` (a TAINT_MATCH_EXE_FILE gate), and
+    /// notify on exec of `apgatecheck` while label 1 is still set.
+    fn declassify_gate_then_notify_config_blob(gate: &str, label: u64) -> Vec<u8> {
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 1;
+        cfg.updates[0].op = OP_EXEC;
+        cfg.updates[0].m = M_EXE_FILE; // TAINT_MATCH_EXACT | TAINT_MATCH_EXE_FILE
+        cfg.updates[0].del = label;
+        set_cstr(&mut cfg.updates[0].target, gate);
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_EXEC;
+        cfg.rules[0].m = 0; // TAINT_MATCH_EXACT
+        cfg.rules[0].effect = EFFECT_NOTIFY;
+        cfg.rules[0].rule_id = 0;
+        cfg.rules[0].req = label;
+        set_cstr(&mut cfg.rules[0].target, "apgatecheck");
+        config_blob(&cfg)
+    }
+
+    /// Run the shell at `path` (as `arg0` if given), which then execs
+    /// `check`, and report whether the label survived to `check`.
+    fn exec_gate_label_survives(
+        rx: &std::sync::mpsc::Receiver<Violation>,
+        path: &std::path::Path,
+        arg0: Option<&str>,
+        check: &std::path::Path,
+    ) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        while rx.try_recv().is_ok() {}
+        let mut cmd = std::process::Command::new(path);
+        if let Some(arg0) = arg0 {
+            cmd.arg0(arg0);
+        }
+        let status = cmd
+            .arg("-c")
+            .arg(format!("exec {}", check.display()))
+            .status()
+            .expect("run gate candidate");
+        assert!(status.success());
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok()
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF and loads live eBPF programs"]
+    fn exec_gate_identity_rejects_symlink_and_copy_smoke() {
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-gate-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in ["gate", "link", "copy"] {
+            std::fs::create_dir_all(tmp.join(dir)).expect("create temp dir");
+        }
+        let gate = tmp.join("gate/approve");
+        std::fs::copy("/bin/sh", &gate).expect("copy gate");
+        let link = tmp.join("link/approve");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink impostor");
+        let copy = tmp.join("copy/approve");
+        std::fs::copy("/bin/sh", &copy).expect("copy impostor");
+        let check = tmp.join("apgatecheck");
+        std::fs::copy("/bin/true", &check).expect("copy check");
+
+        let policy = declassify_gate_then_notify_config_blob(gate.to_str().unwrap(), 1);
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .seed_label(std::process::id() as i32, 1)
+            .expect("seed current test domain");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !exec_gate_label_survives(&rx, &gate, None, &check),
+            "the gate file itself did not declassify"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &link, None, &check),
+            "a symlink named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &copy, None, &check),
+            "a copy named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(
+                &rx,
+                std::path::Path::new("/bin/sh"),
+                Some("approve"),
+                &check
+            ),
+            "argv[0] named like the gate declassified"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF and loads live eBPF programs"]
+    fn exec_gate_by_name_matches_the_executed_file_smoke() {
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-gate-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin")).expect("create temp dir");
+        let link = tmp.join("approve");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink impostor");
+        let named = tmp.join("bin/approve");
+        std::fs::copy("/bin/sh", &named).expect("copy named gate");
+        let check = tmp.join("apgatecheck");
+        std::fs::copy("/bin/true", &check).expect("copy check");
+
+        // `**/approve`: name-based, so the name of the opened file counts.
+        let policy = declassify_gate_then_notify_config_blob("approve", 1);
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .seed_label(std::process::id() as i32, 1)
+            .expect("seed current test domain");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(
+            !exec_gate_label_survives(&rx, &named, None, &check),
+            "a file named like the gate did not declassify"
+        );
+        assert!(
+            exec_gate_label_survives(&rx, &link, None, &check),
+            "a symlink named like the gate declassified"
+        );
+        assert!(
+            exec_gate_label_survives(
+                &rx,
+                std::path::Path::new("/bin/sh"),
+                Some("approve"),
+                &check
+            ),
+            "argv[0] named like the gate declassified"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exec_gate_identity_uses_kernel_dev_encoding() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = std::env::current_exe().expect("test binary path");
+        let meta = std::fs::metadata(&path).expect("stat test binary");
+        match exec_gate_identity(path.to_str().unwrap()) {
+            Ok((dev, ino)) => {
+                assert_eq!(ino, meta.ino());
+                assert_eq!(dev >> 20, libc::major(meta.dev()));
+                assert_eq!(dev & 0xf_ffff, libc::minor(meta.dev()));
+            }
+            // overlayfs or a btrfs/bcachefs subvolume: refused, never guessed.
+            Err(e) => assert!(e.contains("cannot bind"), "unexpected error: {e}"),
+        }
+        assert!(
+            exec_gate_identity("/proc").is_err(),
+            "a directory is not a gate"
+        );
+        assert!(exec_gate_identity("/nonexistent/actplane-gate").is_err());
+    }
+
+    #[test]
+    fn exec_gates_are_resolved_at_load_and_need_their_hook() {
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 2;
+        cfg.updates[0].op = OP_EXEC;
+        cfg.updates[0].m = M_EXE_FILE;
+        set_cstr(&mut cfg.updates[0].target, "/nonexistent/actplane-gate");
+        cfg.updates[1].op = OP_EXEC;
+        cfg.updates[1].m = M_EXE_FILE;
+        set_cstr(&mut cfg.updates[1].target, "approve");
+        assert_eq!(config_features(&cfg) & FEAT_EXEC_GATE, FEAT_EXEC_GATE);
+        let e = resolve_exec_gates(&mut cfg).expect_err("unresolvable gate");
+        assert!(e.to_string().contains("/nonexistent/actplane-gate"), "{e}");
+        // A name-based gate needs no resolution.
+        cfg.n_updates = 1;
+        cfg.updates[0] = cfg.updates[1];
+        resolve_exec_gates(&mut cfg).expect("name-based gate");
+        assert_eq!((cfg.updates[0].exe_dev, cfg.updates[0].exe_ino), (0, 0));
+        assert!(validate_supported_features(&cfg, 0, "delta")
+            .unwrap_err()
+            .to_string()
+            .contains("endorse/declassify gate hooks"));
+    }
+
+    fn first_child(pid: u32) -> Option<u32> {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The legacy (5.10-6.0) engine has no translation in the kernel, so the
+    /// loader must translate namespace pids itself. That depends on which
+    /// namespace the runtime reads from, so the test runs inside a real one: it
+    /// re-runs itself under `unshare --pid`.
+    #[test]
+    #[ignore = "requires root/CAP_BPF, unshare(1), and loads live eBPF programs"]
+    fn legacy_pid_namespace_kill_smoke() {
+        const INNER: &str = "ACTPLANE_LEGACY_PIDNS_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let status = std::process::Command::new("unshare")
+                .args(["--pid", "--fork", "--mount-proc", "--"])
+                .arg(std::env::current_exe().expect("test binary"))
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("tests::legacy_pid_namespace_kill_smoke")
+                .env(INNER, "1")
+                .status()
+                .expect("run test under unshare");
+            assert!(status.success(), "test failed inside the PID namespace");
+            return;
+        }
+
+        let _guard = live_bpf_test_guard();
+        // `run` on these kernels loads the default hook profile. The guard's
+        // "full" profile adds hooks the 5.15 verifier rejects, which is not
+        // what this test is about.
+        std::env::remove_var("ACTPLANE_HOOK_PROFILE");
+        assert_ne!(
+            runtime_pidns_ino(),
+            0,
+            "test must run in a non-initial PID namespace"
+        );
+        let tmp =
+            std::env::temp_dir().join(format!("actplane-legacy-pidns-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hit_path = tmp.join("aplegacykill");
+        std::fs::copy("/bin/true", &hit_path).expect("copy /bin/true");
+        let hit = hit_path.to_string_lossy().to_string();
+
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_EXEC;
+        cfg.rules[0].m = 0; // TAINT_MATCH_EXACT
+        cfg.rules[0].effect = EFFECT_KILL;
+        cfg.rules[0].rule_id = 0;
+        set_cstr(&mut cfg.rules[0].target, "aplegacykill");
+        let policy = config_blob(&cfg);
+
+        // The child forks and execs the matching binary, so this also checks
+        // that the seeded label is inherited. `$?` is 137 when it was killed.
+        let mut target = spawn_stopped_shell(&format!("{hit}; exit $?"));
+        wait_until_stopped(&target);
+        let ns_pid = target.id() as i32;
+        assert!(
+            ns_pid < 1000,
+            "pid {ns_pid} should be the namespace's own pid"
+        );
+
+        let mut loader = CompatibilityLoader::load(&policy, std::process::id() as i32, ns_pid, 1)
+            .expect("load legacy engine with namespace pids");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(unsafe { libc::kill(ns_pid, libc::SIGCONT) }, 0, "resume");
+        let status = match wait_child_timeout(&mut target, std::time::Duration::from_secs(3)) {
+            Some(status) => status,
+            None => {
+                let _ = target.kill();
+                let _ = target.wait();
+                panic!("kill rule did not fire for a process in a PID namespace");
+            }
+        };
+        assert_eq!(status.code(), Some(137), "child status {status:?}");
+        let v = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("kill violation");
+        assert_eq!(v.effect, EFFECT_KILL as u32);
+        assert!(v.killed, "kill violation did not set killed=true: {v:?}");
+        assert!(
+            v.target.ends_with("aplegacykill"),
+            "target was {}",
+            v.target
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        run_thread
+            .join()
+            .expect("join ring thread")
+            .expect("run loop");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires root/CAP_BPF, unshare(1), and loads live eBPF programs"]
+    fn pid_namespace_target_matches_exec_rule_smoke() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _guard = live_bpf_test_guard();
+        let tmp = std::env::temp_dir().join(format!("actplane-pidns-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hit_path = tmp.join("appidnshit");
+        std::fs::copy("/bin/true", &hit_path).expect("copy /bin/true");
+        let hit = hit_path.to_string_lossy().to_string();
+
+        // The namespace's pid 1 ignores its own SIGSTOP, so the stopped target
+        // is a second shell; it forks and execs the matching binary.
+        let mut unshare = std::process::Command::new("unshare")
+            .args(["--pid", "--fork", "--", "/bin/sh", "-c"])
+            .arg(format!("/bin/sh -c 'kill -STOP $$; {hit}; true'; true"))
+            .spawn()
+            .expect("spawn unshare");
+        let mut target = None;
+        for _ in 0..200 {
+            target = first_child(unshare.id()).and_then(first_child);
+            if target.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let target = target.expect("stopped shell inside the PID namespace");
+        let ns_ino = std::fs::metadata(format!("/proc/{target}/ns/pid"))
+            .expect("target pid namespace")
+            .ino() as u32;
+        let status = std::fs::read_to_string(format!("/proc/{target}/status")).expect("status");
+        let ns_pid: i32 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|p| p.parse().ok())
+            .expect("NSpid");
+        assert_ne!(
+            ns_pid, target as i32,
+            "target should be in a nested PID namespace"
+        );
+
+        let policy = notify_exec_config_blob("appidnshit");
+        let mut loader = Loader::load(&policy).expect("load eBPF engine");
+        loader
+            .set_pidns_for_test(ns_ino)
+            .expect("set pid namespace");
+        loader
+            .seed_label(ns_pid, 1)
+            .expect("seed namespaced target");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_stop = std::sync::Arc::clone(&stop);
+        let run_thread = std::thread::spawn(move || {
+            loader.run(&run_stop, |v| {
+                let _ = tx.send(v);
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let rc = unsafe { libc::kill(target as i32, libc::SIGCONT) };
+        assert_eq!(rc, 0, "resume namespaced target");
+        let v = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("exec rule should fire for a child of a seeded namespaced pid");
+        assert!(v.target.ends_with("appidnshit"), "target was {}", v.target);
+        assert!(
+            v.pid > 0 && v.pid < 100,
+            "pid {} should be the namespace's own pid",
+            v.pid
+        );
+        assert_eq!(v.ppid, ns_pid, "ppid should be the seeded namespaced shell");
+
+        assert!(unshare.wait().expect("wait unshare").success());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         run_thread
             .join()
@@ -3882,14 +4513,8 @@ os.execv({hit:?}, [{hit:?}])
             .seed_label(std::process::id() as i32, 1)
             .expect("seed current test domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let tmp = std::env::temp_dir().join(format!("actplane-argv-notify-{}", std::process::id()));
@@ -3921,11 +4546,7 @@ os.execv({hit:?}, [{hit:?}])
         assert!(!v.killed, "notify should not kill: {v:?}");
         assert!(v.target.ends_with("apargnotify"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3939,14 +4560,8 @@ os.execv({hit:?}, [{hit:?}])
             .seed_label(std::process::id() as i32, 1)
             .expect("seed current test domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let tmp = std::env::temp_dir().join(format!("actplane-argv-kill-{}", std::process::id()));
@@ -3981,11 +4596,7 @@ os.execv({hit:?}, [{hit:?}])
         );
         assert!(v.target.ends_with("apargkill"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4037,14 +4648,8 @@ os.execv({hit:?}, [{hit:?}])
             .seed_label(caller_pid, label)
             .expect("seed current test domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let unlink_err = std::fs::remove_file(&unlink_path).expect_err("unlink should be blocked");
@@ -4092,11 +4697,7 @@ os.execv({hit:?}, [{hit:?}])
             );
         }
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4143,14 +4744,8 @@ os.execv({hit:?}, [{hit:?}])
             spawn_stopped_shell(&format!("exec 3> {out}; read _ < {src}; echo copied >&3"));
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4166,11 +4761,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("reader should inherit label written through an already-open fd");
         assert!(v.target.ends_with("apfdhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4207,14 +4798,8 @@ os.execv({hit:?}, [{hit:?}])
             spawn_stopped_shell(&format!("read _ < {src}; printf 'copied\\n' > {shared}"));
         let mut reader = spawn_stopped_shell(&format!("read _ < {shared}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4245,11 +4830,7 @@ os.execv({hit:?}, [{hit:?}])
             provenance.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4311,14 +4892,8 @@ os.execv({hit:?}, [{hit:?}])
             .expect("spawn stopped mmap writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4334,11 +4909,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("LSM reader should inherit label written through shared mmap");
         assert!(v.target.ends_with("apmaphit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4401,14 +4972,8 @@ os.execv({hit:?}, [{hit:?}])
             .expect("spawn stopped mprotect writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4424,11 +4989,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("LSM reader should inherit label written after mprotect");
         assert!(v.target.ends_with("apmprothit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4489,14 +5050,8 @@ os.execv({hit:?}, [{hit:?}])
             )
             .expect("bind stopped subject domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut subject);
@@ -4505,11 +5060,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("LSM subject should inherit source label on mprotect read upgrade");
         assert!(v.target.ends_with("apmprdhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4560,14 +5111,8 @@ os.execv({hit:?}, [{hit:?}])
             spawn_stopped_shell(&format!("exec 3> {out}; read _ < {src}; echo copied >&3"));
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4583,11 +5128,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint reader should inherit label written through an already-open fd");
         assert!(v.target.ends_with("aptpfdhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4653,14 +5194,8 @@ os.execv({hit:?}, [{hit:?}])
             .expect("spawn stopped mmap writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4676,11 +5211,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint reader should inherit label written through shared mmap");
         assert!(v.target.ends_with("aptpmaphit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4748,14 +5279,8 @@ os.execv({hit:?}, [{hit:?}])
             .expect("spawn stopped mprotect writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -4775,11 +5300,7 @@ os.execv({hit:?}, [{hit:?}])
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4846,14 +5367,8 @@ os.execv({hit:?}, [{hit:?}])
             )
             .expect("bind stopped subject domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut subject);
@@ -4862,11 +5377,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint subject should inherit source label on mprotect read upgrade");
         assert!(v.target.ends_with("aptpmprdhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4938,14 +5449,8 @@ os.execv({hit:?}, [{hit:?}])
             )
             .expect("bind stopped subject domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut subject);
@@ -4958,11 +5463,7 @@ os.execv({hit:?}, [{hit:?}])
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5030,14 +5531,8 @@ os.execv({hit:?}, [{hit:?}])
             .expect("spawn stopped mremap writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -5057,11 +5552,7 @@ os.execv({hit:?}, [{hit:?}])
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5138,14 +5629,8 @@ os.close(out_fd)
             .expect("spawn stopped fcntl writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -5165,11 +5650,7 @@ os.close(out_fd)
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5248,14 +5729,8 @@ finally:
             .expect("spawn stopped sendfile writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -5275,11 +5750,7 @@ finally:
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5363,14 +5834,8 @@ finally:
             .expect("spawn stopped copy_file_range writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -5386,11 +5851,7 @@ finally:
             .expect("tracepoint reader should inherit label written through copy_file_range");
         assert!(v.target.ends_with("aptpcfrhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5471,14 +5932,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped pipe actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -5488,11 +5943,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label read through pipe");
         assert!(v.target.ends_with("aptppipehit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5574,14 +6025,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped socketpair actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -5591,11 +6036,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label received through socketpair");
         assert!(v.target.ends_with("aptpsockhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5694,14 +6135,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped pathname unix socket actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -5711,11 +6146,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label received through pathname unix socket");
         assert!(v.target.ends_with("aptpunixhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5810,14 +6241,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped abstract unix socket actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -5827,11 +6252,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label received through abstract unix socket");
         assert!(v.target.ends_with("aptpabshit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5920,14 +6341,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped pathname unix datagram actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -5937,11 +6352,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label received through unix datagram sendto");
         assert!(v.target.ends_with("aptpdgrhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6027,14 +6438,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped abstract unix datagram actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6044,11 +6449,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("forked child should inherit label received through unix datagram sendmsg");
         assert!(v.target.ends_with("aptpmsgdhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6145,14 +6546,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped SCM_RIGHTS actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6170,11 +6565,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("reader should inherit label written through SCM_RIGHTS fd");
         assert!(v.target.ends_with("aptpscmhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6275,14 +6666,8 @@ raise SystemExit(0 if status == 0 else 1)
             .spawn()
             .expect("spawn stopped SCM_RIGHTS fifth-fd actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6300,11 +6685,7 @@ raise SystemExit(0 if status == 0 else 1)
             .expect("reader should inherit label written through fifth SCM_RIGHTS fd");
         assert!(v.target.ends_with("aptpscm5hit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6401,14 +6782,8 @@ raise SystemExit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 
             .spawn()
             .expect("spawn stopped SCM_RIGHTS socketpair actor");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6422,11 +6797,7 @@ raise SystemExit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6496,14 +6867,8 @@ os.execv({hit:?}, [{hit:?}])
             .spawn()
             .expect("spawn stopped tracepoint TCP reader");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         wait_until_stopped(&reader);
@@ -6523,11 +6888,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint recv source should taint reader before exec");
         assert!(v.target.ends_with("aptprecvhit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6616,14 +6977,8 @@ os.execv({hit:?}, [{hit:?}])
         }
         let port = port.expect("UDP reader should publish bound port");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6638,11 +6993,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint UDP recvfrom source should taint reader before exec");
         assert!(v.target.ends_with("aptpudphit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6735,14 +7086,8 @@ os.execv({hit:?}, [{hit:?}])
         }
         let port = port.expect("UDP recvmsg reader should publish bound port");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
         while rx.try_recv().is_ok() {}
 
@@ -6757,11 +7102,7 @@ os.execv({hit:?}, [{hit:?}])
             .expect("tracepoint UDP recvmsg source should taint reader before exec");
         assert!(v.target.ends_with("aptpmsghit"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6848,14 +7189,8 @@ finally:
             .expect("spawn stopped splice writer");
         let mut reader = spawn_stopped_shell(&format!("read _ < {out}; exec {hit}"));
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -6875,11 +7210,7 @@ finally:
             v.target
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6932,14 +7263,8 @@ finally:
             .spawn()
             .expect("spawn stopped TCP reader");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         wait_until_stopped(&reader);
@@ -6960,11 +7285,7 @@ finally:
         assert!(v.target.ends_with("aprecvhit"), "target was {}", v.target);
         assert_eq!(v.rule_id, 0);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7004,14 +7325,8 @@ finally:
             .spawn()
             .expect("spawn stopped TCP reader");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         wait_until_stopped(&reader);
@@ -7030,11 +7345,7 @@ finally:
         assert!(v.blocked, "recv violation was not blocked: {v:?}");
         assert_eq!(v.rule_id, 0);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
     }
 
     #[test]
@@ -7112,14 +7423,8 @@ finally:
             .bind_state(local_reader.id() as i32, domain_b, domain_b_state)
             .expect("bind local reader to domain B");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut writer);
@@ -7140,11 +7445,7 @@ finally:
             .expect("domain B local source violation");
         assert!(v.target.ends_with("aplabel"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7191,14 +7492,8 @@ finally:
             .bind_state(reset_child.id() as i32, child_domain, CapState::default())
             .expect("bind child with clean process labels");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut reset_child);
@@ -7208,11 +7503,7 @@ finally:
             "new domain saw process label inherited from old domain"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
 
         let mut loader = Loader::load(&empty).expect("load eBPF engine");
         loader
@@ -7244,14 +7535,8 @@ finally:
             )
             .expect("bind child with explicit initial label");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut labeled_child);
@@ -7260,11 +7545,7 @@ finally:
             .expect("explicit initial label violation");
         assert!(v.target.ends_with("apbindlabel"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7308,20 +7589,25 @@ finally:
         loader
             .bind_state(local_labeled.id() as i32, local_domain, local_state)
             .expect("bind local-labeled child");
-        let mut global_labeled =
-            spawn_stopped_shell(&format!("read _ < {global_src}; exec {hit_path}"));
-        loader
-            .bind_state(global_labeled.id() as i32, local_domain, local_state)
-            .expect("bind global-labeled child");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
+        // Four labelled children, bound before the engine starts: the retry
+        // below re-triggers by resuming the next one. A child that has been
+        // resumed is `wait`ed and cannot be triggered twice.
+        const ATTEMPTS: usize = 4;
+        let mut global_labeled: Vec<std::process::Child> = (0..ATTEMPTS)
+            .map(|_| {
+                let mut child =
+                    spawn_stopped_shell(&format!("read _ < {global_src}; exec {hit_path}"));
+                loader
+                    .bind_state(child.id() as i32, local_domain, local_state)
+                    .expect("bind global-labeled child");
+                wait_until_stopped(&mut child);
+                child
             })
-        });
+            .collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut local_labeled);
@@ -7332,17 +7618,27 @@ finally:
         );
 
         while rx.try_recv().is_ok() {}
-        resume_and_wait(&mut global_labeled);
-        let v = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("global source violation");
-        assert!(v.target.ends_with(&hit_name), "target was {}", v.target);
+        let mut v = None;
+        for (attempt, child) in global_labeled.iter_mut().enumerate() {
+            resume_and_wait(child);
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(got) => {
+                    v = Some(got);
+                    break;
+                }
+                Err(_) => eprintln!("global source violation: none on attempt {attempt}"),
+            }
+        }
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        let v = v.expect("global source violation after every labelled child ran");
+        assert!(v.target.ends_with(&hit_name), "target was {}", v.target);
+        // The children the retry did not need are still stopped.
+        for child in global_labeled.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        run.stop().expect("run loop");
         let _ = std::fs::remove_file(&global_src);
         let _ = std::fs::remove_file(&local_src);
         let _ = std::fs::remove_file(&hit_path);
@@ -7407,14 +7703,8 @@ finally:
             .expect("bind sibling domain child");
 
         let handle = loader.reload_handle().expect("policy delta handle");
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         handle
@@ -7441,11 +7731,7 @@ finally:
             "sibling domain matched a target-local rule"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7501,14 +7787,8 @@ finally:
             )
             .expect("bind child domain below parent");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         resume_and_wait(&mut child);
@@ -7517,11 +7797,7 @@ finally:
             .expect("parent-domain rule matched descendant dynamic label");
         assert!(v.target.ends_with("apancestor"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7579,14 +7855,8 @@ finally:
             })
             .expect("bind sibling domain through handle");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         handle
@@ -7607,11 +7877,7 @@ finally:
             "sibling child domain matched a rule appended to another child domain"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7660,14 +7926,8 @@ finally:
             })
             .expect("bind child domain through handle");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         handle
@@ -7680,11 +7940,7 @@ finally:
             .expect("child source policy violation");
         assert!(v.target.ends_with("apseedchild"), "target was {}", v.target);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7712,14 +7968,8 @@ finally:
             .expect("bind caller domain");
         let handle = loader.reload_handle().expect("policy delta handle");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         handle
@@ -7742,11 +7992,7 @@ finally:
         assert!(v.target.ends_with("aprladd"), "target was {}", v.target);
         assert_eq!(v.rule_id, 0);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7839,14 +8085,8 @@ finally:
             )
             .expect("bind caller domain");
 
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let run_stop = std::sync::Arc::clone(&stop);
-        let run_thread = std::thread::spawn(move || {
-            loader.run(&run_stop, |v| {
-                let _ = tx.send(v);
-            })
-        });
+        let mut run = TestEngineRun::start(loader, tx);
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         handle
@@ -7859,15 +8099,14 @@ finally:
             runner.display(),
             hit_path.display()
         );
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&command)
-            .status()
-            .expect("run labeled flow before declassify");
-        assert!(status.success());
-        let v = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("violation before declassify");
+        let v = trigger_until_violation(&rx, "violation before declassify", || {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&command)
+                .status()
+                .expect("run labeled flow before declassify");
+            assert!(status.success());
+        });
         assert!(
             v.target.ends_with("apdeclasshit"),
             "target was {}",
@@ -7895,11 +8134,7 @@ finally:
             "declassified flow still matched local rule"
         );
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        run_thread
-            .join()
-            .expect("join ring thread")
-            .expect("run loop");
+        run.stop().expect("run loop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

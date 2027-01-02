@@ -16,6 +16,7 @@
 #define TE_POLICY_BLOCK_EXEC    (1U << 7)
 #define TE_POLICY_BLOCK_FILE    (1U << 8)
 #define TE_POLICY_BLOCK_CONNECT (1U << 9)
+#define TE_POLICY_EXEC_GATE     (1U << 10) /* record exec'd files for gates */
 
 #include "taint.h"
 

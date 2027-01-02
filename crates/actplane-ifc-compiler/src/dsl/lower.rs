@@ -23,6 +23,9 @@ const M_PREFIX: u8 = 1;
 const M_SUFFIX: u8 = 2;
 const M_ANY: u8 = 3;
 const M_CONTAINS: u8 = 4;
+/// Flag on endorse/declassify gate updates: match the file exec opened, not
+/// the caller-chosen comm/argv[0] (TAINT_MATCH_EXE_FILE in bpf/taint.h).
+const M_EXE_FILE: u8 = 0x80;
 const MAX_CONTAINS_LITERAL: usize = 16; // mirrors TAINT_SUF_MAX in bpf/taint.h
 const OP_EXEC: u8 = 0;
 const OP_OPEN: u8 = 1;
@@ -36,47 +39,51 @@ const C_TARGET: u8 = 3;
 const EFFECT_NOTIFY: u8 = 0;
 const EFFECT_BLOCK: u8 = 1;
 const EFFECT_KILL: u8 = 2;
-const GATE_IMMEDIATE: i32 = -1;
+pub const GATE_IMMEDIATE: i32 = -1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CUpdate {
-    op: u8,
-    m: u8,
-    target: [u8; PAT],
-    arg: [u8; ARG],
-    add: u64,
-    del: u64,
-    gates: u64,
-    invals: u64,
-    ipv4: u32,
-    ipv4_mask: u32,
-    gate_exit_code: i32,
-    domain_id: u32,
+pub struct CUpdate {
+    pub op: u8,
+    pub m: u8,
+    pub target: [u8; PAT],
+    pub arg: [u8; ARG],
+    pub add: u64,
+    pub del: u64,
+    pub gates: u64,
+    pub invals: u64,
+    pub ipv4: u32,
+    pub ipv4_mask: u32,
+    pub gate_exit_code: i32,
+    pub domain_id: u32,
+    /// Identity of an absolute gate path; filled by the engine loader, which
+    /// stat()s `target` when the policy is installed.
+    pub exe_ino: u64,
+    pub exe_dev: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CRule {
-    op: u8,
-    m: u8,
-    cond_kind: u8,
-    cond_neg: u8,
-    cond_match: u8,
-    effect: u8,
-    target: [u8; PAT],
-    arg: [u8; ARG],
-    cond_pat: [u8; PAT],
-    req: u64,
-    forbid: u64,
-    gate: u64,
-    rule_id: u32,
-    ipv4: u32,
-    ipv4_mask: u32,
-    cond_ipv4: u32,
-    cond_ipv4_mask: u32,
-    gate_idx: u32,
-    domain_id: u32,
-    since_mask: u64,
+pub struct CRule {
+    pub op: u8,
+    pub m: u8,
+    pub cond_kind: u8,
+    pub cond_neg: u8,
+    pub cond_match: u8,
+    pub effect: u8,
+    pub target: [u8; PAT],
+    pub arg: [u8; ARG],
+    pub cond_pat: [u8; PAT],
+    pub req: u64,
+    pub forbid: u64,
+    pub gate: u64,
+    pub rule_id: u32,
+    pub ipv4: u32,
+    pub ipv4_mask: u32,
+    pub cond_ipv4: u32,
+    pub cond_ipv4_mask: u32,
+    pub gate_idx: u32,
+    pub domain_id: u32,
+    pub since_mask: u64,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -143,6 +150,28 @@ fn shorten_repo_relative_exact_literal(path: &str) -> String {
         return shorten_contains_literal(&format!("{}/", parent));
     }
     shorten_contains_literal(path)
+}
+
+/// True when an endorse/declassify gate names one file: an absolute path
+/// with no glob. The engine binds such a gate to that file's inode when the
+/// policy is installed; any other gate matches the name of the executed file.
+pub fn gate_is_identity(pat: &str) -> bool {
+    pat.starts_with('/') && !pat.contains('*')
+}
+
+/// (match, literal) lowering for endorse/declassify gates.
+fn lower_gate(pat: &str) -> Result<(u8, String), String> {
+    if gate_is_identity(pat) {
+        if pat.len() >= PAT {
+            return Err(format!(
+                "gate path `{pat}` is longer than {} bytes",
+                PAT - 1
+            ));
+        }
+        return Ok((M_EXACT | M_EXE_FILE, pat.to_string()));
+    }
+    let (m, lit) = lower_exec(pat);
+    Ok((m | M_EXE_FILE, lit))
 }
 
 /// (match, literal) lowering for path patterns.
@@ -269,6 +298,47 @@ mod tests {
             lower_path("/tmp/guarded/file.txt"),
             (M_EXACT, "/tmp/guarded/file.txt".into())
         );
+    }
+
+    #[test]
+    fn gates_match_the_executed_file() {
+        let pol = crate::dsl::parse::parse(
+            r#"
+            endorse REVIEWED by exec "/usr/local/bin/human-approve"
+            declassify SECRET by exec "**/redact"
+            "#,
+        )
+        .expect("parse gates");
+        let compiled = compile(&pol).expect("compile gates");
+        let cfg: CConfig =
+            unsafe { std::ptr::read_unaligned(compiled.bytes.as_ptr() as *const CConfig) };
+        assert_eq!(cfg.n_updates, 2);
+        let abs = &cfg.updates[0];
+        assert_eq!(abs.op, OP_EXEC);
+        assert_eq!(abs.m, M_EXACT | M_EXE_FILE);
+        assert!(pat_eq(&abs.target, "/usr/local/bin/human-approve"));
+        // The engine loader fills the identity when it installs the policy.
+        assert_eq!((abs.exe_dev, abs.exe_ino), (0, 0));
+        assert_eq!(abs.add, compiled.labels["REVIEWED"]);
+        let glob = &cfg.updates[1];
+        assert_eq!(glob.m, M_EXACT | M_EXE_FILE);
+        assert!(pat_eq(&glob.target, "redact"));
+        assert_eq!(glob.del, compiled.labels["SECRET"]);
+        assert_eq!((glob.exe_dev, glob.exe_ino), (0, 0));
+    }
+
+    #[test]
+    fn gate_identity_needs_an_absolute_path_without_glob() {
+        assert!(gate_is_identity("/usr/local/bin/human-approve"));
+        assert!(!gate_is_identity("**/human-approve"));
+        assert!(!gate_is_identity("/opt/tools/*/approve"));
+        assert!(!gate_is_identity("human-approve"));
+        assert_eq!(
+            lower_gate("/opt/approve*"),
+            Ok((M_PREFIX | M_EXE_FILE, "approve".into()))
+        );
+        let long = format!("/{}", "a".repeat(PAT));
+        assert!(lower_gate(&long).unwrap_err().contains("longer than"));
     }
 
     #[test]
@@ -520,6 +590,8 @@ impl Ctx {
             ipv4_mask: spec.ipv4_mask,
             gate_exit_code: spec.gate_exit_code,
             domain_id: 0,
+            exe_ino: 0,
+            exe_dev: 0,
         };
         set_pat(&mut u.target, spec.target);
         if !spec.arg.is_empty() {
@@ -789,6 +861,36 @@ pub struct Compiled {
     /// Non-empty values are the IPv4 A records expanded into kernel matchers;
     /// an empty value means resolution was attempted but yielded no IPv4.
     pub endpoint_resolutions: HashMap<String, Vec<String>>,
+    config: CConfig, // retained next to `bytes`; `tables()` hands out its in-use rows
+}
+
+impl Compiled {
+    /// Construct a `Compiled` carrying only rule metadata (for diagnostics and unit tests).
+    pub fn from_meta(meta: Vec<RuleMeta>) -> Self {
+        let reasons = meta.iter().map(|m| m.reason.clone()).collect();
+        Self {
+            bytes: Vec::new(),
+            reasons,
+            meta,
+            labels: std::collections::HashMap::new(),
+            endpoint_resolutions: std::collections::HashMap::new(),
+            config: unsafe { std::mem::zeroed() },
+        }
+    }
+
+    /// The lowered kernel tables this policy compiled to, bounded to the
+    /// `n_updates`/`n_rules` rows actually in use (the rest of the fixed blob
+    /// is zero padding).
+    ///
+    /// These are the exact table rows the enforcement engine matches against,
+    /// so the userspace policy simulator ([`super::sim`]) sees the same IR
+    /// the kernel would.
+    pub fn tables(&self) -> (&[CUpdate], &[CRule]) {
+        (
+            &self.config.updates[..self.config.n_updates as usize],
+            &self.config.rules[..self.config.n_rules as usize],
+        )
+    }
 }
 
 fn collect_label_names(pol: &Policy) -> Vec<String> {
@@ -916,7 +1018,7 @@ pub fn compile_with_labels(
     }
     for x in &pol.xforms {
         let bit = ctx.label_bit(&x.label)?;
-        let (m, lit) = lower_exec(&x.gate);
+        let (m, lit) = lower_gate(&x.gate)?;
         ctx.add_update(UpdateSpec {
             op: OP_EXEC,
             m,
@@ -1066,6 +1168,7 @@ pub fn compile_with_labels(
     .to_vec();
     Ok(Compiled {
         bytes,
+        config: cfg,
         reasons,
         meta,
         labels: ctx.labels,

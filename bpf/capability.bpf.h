@@ -44,6 +44,7 @@
 #define TE_POLICY_BLOCK_EXEC    (1U << 7)
 #define TE_POLICY_BLOCK_FILE    (1U << 8)
 #define TE_POLICY_BLOCK_CONNECT (1U << 9)
+#define TE_POLICY_EXEC_GATE     (1U << 10) /* record exec'd files for gates */
 #endif
 
 struct cap_state {
@@ -277,6 +278,9 @@ static __always_inline int cap_update_supported(const struct taint_update *u)
 		return 0;
 	if (u->op == TOP_RECV && !(policy_features & TE_POLICY_RECV))
 		return 0;
+	if (u->op == TOP_EXEC && (u->match & TAINT_MATCH_EXE_FILE) &&
+	    !(policy_features & TE_POLICY_EXEC_GATE))
+		return 0;
 	return 1;
 }
 
@@ -486,7 +490,7 @@ static long cap_request_cb(struct bpf_dynptr *dynptr, void *data)
 static __always_inline void cap_drain_current(void)
 {
 	struct cap_drain_ctx ctx = {
-		.current_pid = bpf_get_current_pid_tgid() >> 32,
+		.current_pid = te_cur_tgid(),
 	};
 	bpf_user_ringbuf_drain(&cap_req, cap_request_cb, &ctx, 0);
 	cap_count(CAP_STAT_DRAIN);

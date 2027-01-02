@@ -16,13 +16,30 @@ Use `--json` for CI:
 actplane compile --json > actplane-compile-report.json
 ```
 
+## Backends
+
+| Backend | Selected with | Privileges | What it enforces |
+| --- | --- | --- | --- |
+| `bpf-lsm` (default) | `--backend bpf-lsm` or nothing | root or `CAP_BPF` + `CAP_PERFMON` + `CAP_SYS_ADMIN`; pre-op `block` needs `lsm=bpf` | the whole language: labels, propagation, gates, argv, all effects |
+| `unprivileged` (step 1, static tier) | `--backend unprivileged` on `run` and `compile` | none | `block` clauses that map exactly onto Landlock allow-lists and seccomp filters; any other clause makes the policy fail closed |
+
+Review a policy for the unprivileged backend with:
+
+```bash
+actplane compile --backend unprivileged --explain
+actplane run --backend unprivileged -- <cmd>
+```
+
+See [`design/unprivileged-backend.md`](design/unprivileged-backend.md) for
+the mapping, kernel requirements, and limits.
+
 ## Effects
 
-| Effect | What it means | Requires BPF-LSM | Use when |
-| --- | --- | ---: | --- |
-| `notify` | Record feedback; operation proceeds | No | Observe-first rollout, reminders, non-fatal workflow guidance |
-| `block` | Pre-operation denial in a BPF-LSM hook | Yes | Security-sensitive file/network/process policy that must not commit |
-| `kill` | Terminate the matching task and emit feedback | No for tracepoint-backed operations | Argv-sensitive exec rules such as `git push`, `git commit`, `git branch` |
+| Effect | What it means | Requires BPF-LSM | Unprivileged backend (step 1) | Use when |
+| --- | --- | ---: | --- | --- |
+| `notify` | Record feedback; operation proceeds | No | Unsupported (needs the step 2 supervisor) | Observe-first rollout, reminders, non-fatal workflow guidance |
+| `block` | Pre-operation denial in a BPF-LSM hook | Yes | Yes for static clauses: Landlock (`EACCES`) or seccomp (`EPERM`) | Security-sensitive file/network/process policy that must not commit |
+| `kill` | Terminate the matching task and emit feedback | No for tracepoint-backed operations | Unsupported (needs the step 2 supervisor) | Argv-sensitive exec rules such as `git push`, `git commit`, `git branch` |
 
 If several clauses match one event, ActPlane chooses the strongest effect:
 
@@ -32,16 +49,40 @@ kill > block > notify
 
 ## Operation Coverage
 
-| Operation pattern | Pre-op `block` | `kill` / `notify` | Notes |
-| --- | --- | --- | --- |
-| `exec "git"` | Yes, with BPF-LSM | Yes | Executable identity can be denied pre-op. |
-| `exec "git" "push"` | Not pre-op today | Yes | Argv-token predicates are observed after exec; use `kill`. |
-| `open file PAT` | Yes, with BPF-LSM | Yes | Use for mandatory mediation and protected files. |
-| `read file PAT` | Yes, with BPF-LSM | Yes | Also introduces source labels from file sources. |
-| `write file PAT` | Yes, with BPF-LSM | Yes | Covers writes, creates, truncates when hooks are active. |
-| `unlink file PAT` | Yes, with BPF-LSM | Yes | Use for destructive-operation policy. |
-| `connect endpoint PAT` | Yes for supported endpoint forms, with BPF-LSM | Yes | Numeric IPv4 support is strongest today. |
-| `recv endpoint PAT` | Yes for connected IPv4 recv, with BPF-LSM | Yes | Endpoint-source ingress support depends on hook profile. |
+| Operation pattern | Pre-op `block` | `kill` / `notify` | Unprivileged backend (step 1) | Notes |
+| --- | --- | --- | --- | --- |
+| `exec "git"` | Yes, with BPF-LSM | Yes | Unsupported: refusing one program is not an allow-list; `block exec "*"` with optional `unless target "/dir/**"` is exact | Executable identity can be denied pre-op. |
+| `exec "git" "push"` | Not pre-op today | Yes | Unsupported (argv needs the step 2 supervisor) | Argv-token predicates are observed after exec; use `kill`. |
+| `open file PAT` | Yes, with BPF-LSM | Yes | Exact for `"/**"` targets with optional `unless target "/dir/**"` or an exact path | Use for mandatory mediation and protected files. Not accepted by the pinned engine; see below. |
+| `read file PAT` | Yes, with BPF-LSM | Yes | Same as `open` | Also introduces source labels from file sources. A `read` rule is not accepted by the pinned engine; see below. |
+| `write file PAT` | Yes, with BPF-LSM | Yes | Exact for `"/**"` targets with optional `unless target "/dir/**"` or an exact path (Landlock ABI 3) | Covers writes, creates, truncates when hooks are active. Not accepted by the pinned engine; see below. |
+| `unlink file PAT` | Yes, with BPF-LSM | Yes | Same as `write` (both lower to the kernel write op) | Use for destructive-operation policy. Not accepted by the pinned engine; see below. |
+| `connect endpoint PAT` | Yes for supported endpoint forms, with BPF-LSM | Yes | Exact for `"*"` (also refuses IPv6, UDP, and other non-TCP sockets); allow-lists unsupported | Numeric IPv4 support is strongest today. |
+| `recv endpoint PAT` | Yes for connected IPv4 recv, with BPF-LSM | Yes | Unsupported | Endpoint-source ingress support depends on hook profile. |
+
+Label predicates (`if L`), `unless after`, and `unless lineage-includes` are
+unsupported by the unprivileged backend in step 1, except `if COMMAND` (or
+`if AGENT`), the runner label that `run` seeds on the whole launched tree.
+
+### File rules and the pinned engine
+
+On Linux 6.1 and newer, `actplane run`, `watch`, MCP auto-attach and child
+runs apply the policy as a runtime delta to the pinned singleton engine. That
+engine is loaded with hook classes reserved (file flow, network, block hooks)
+but without file sink rule matching or path contains/suffix matchers, so a
+policy that needs them is refused at startup with an error such as
+`requires features not enabled when the eBPF engine was loaded: write sink
+rules`. This covers:
+
+- rules on `read`, `open`, `write` and `unlink` file operations;
+- path patterns that lower to contains or suffix matchers, in rules or
+  sources (`compile --explain` shows the lowered matcher).
+
+Exec, connect and recv rules, and file sources with exact, prefix or any
+patterns, work with the pinned engine. On Linux 5.10-6.0, `run` loads a
+static engine from the policy itself, and file rules are enabled there when
+the policy uses them. Loading the engine directly with the policy, as
+`script/e2e_examples.sh` does with `bpf/process --config`, also enables them.
 
 ## Pattern Support
 
@@ -54,7 +95,7 @@ kill > block > notify
 | Endpoint numeric IPv4, e.g. `10.0.0.` or `127.` | Supported | This is the recommended endpoint policy form today. |
 | Hostname endpoint glob | Surface syntax accepted, kernel support limited | `compile --explain` reports support details. |
 | IPv6 endpoint glob | Surface syntax accepted, kernel support limited | `compile --explain` reports support details. |
-| Path contains/suffix in runtime deltas | Requires profile reservation | Deltas cannot introduce hook/matcher classes not reserved at load time. |
+| Path contains/suffix in runtime deltas | Not accepted by the pinned engine | No hook profile reserves these matcher classes; see [File rules and the pinned engine](#file-rules-and-the-pinned-engine). |
 
 ## Hook Profiles
 
@@ -85,6 +126,13 @@ domain deltas whose final policy is not known at startup.
 
 Tracepoint-only mode is still useful for observation, corrective feedback, and
 many harness-level policies. Use BPF-LSM for hard security boundaries.
+
+When a `run`/`watch`/MCP session starts with a `block` clause that cannot
+pre-deny on this host, ActPlane prints a prominent startup diagnostic on
+stderr naming the affected rule and the effective behavior. Without a usable
+BPF-LSM pre-operation hook, a `block` rule is unsupported and will not fire in
+tracepoint mode. Use `notify` for report-only handling or `kill` where
+post-operation termination is acceptable.
 
 ## Data-Flow Semantics
 
@@ -181,6 +229,27 @@ or project MCP auto-attach:
 ```bash
 actplane init --with-mcp
 ```
+
+## Troubleshooting: An Operation Proceeded
+
+When an operation you expected ActPlane to stop went through:
+
+1. Run `actplane doctor`. Its "Enforcement modes" section says whether
+   pre-operation `block` is available on this host and lists every `block`
+   clause of the policy that cannot pre-deny here, with the reason.
+2. If `block` is unavailable, BPF-LSM is not active (or
+   `ACTPLANE_FORCE_TRACEPOINT` is set): those `block` rules do not fire.
+   Enable BPF-LSM, or change the clause to `kill` (post-operation termination)
+   or `notify` (report only).
+3. An argv-sensitive rule such as `block exec "git" "push"` never pre-denies,
+   even with BPF-LSM, because argv is only visible after exec. Use
+   `kill exec "git" "push"`.
+4. Check how the agent was started. `actplane run` covers it from process
+   start, `actplane mcp --auto-attach-parent` from when the agent starts the
+   MCP server, and `actplane attach --pid` only from the attach onward (see
+   Attach Limits above).
+5. Run `actplane compile --explain` for each clause's requested effect, its
+   effective enforcement and timing, and the lowered kernel matchers.
 
 ## Recommended Rollout
 

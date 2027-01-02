@@ -1,5 +1,9 @@
 version: 1
+# The gate is bound to the file at this absolute path when the policy is
+# installed, so it must sit outside every path the confined domain can write.
+# `actplane run` also needs the COMMAND label on the launched command.
 policy: |
+  source COMMAND = exec "**"
   source UNTRUST = endpoint "*"
   source UNTRUST = file "**/downloads/**"
 
@@ -8,4 +12,4 @@ policy: |
     block exec "**/deploy*" if UNTRUST and not REVIEWED
     because "untrusted input must not drive privileged actions"
 
-  endorse REVIEWED by exec "**/human-approve"
+  endorse REVIEWED by exec "/usr/local/bin/human-approve"
